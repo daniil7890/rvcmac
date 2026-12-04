@@ -15,7 +15,9 @@ Input:
   --a and --b are labels. Compare modes (cpu vs ane-gpu), or a candidate against a baseline.
 
 Output:
-  <out>/results.json   per-file metrics, the decision below, `passed`, and `perf` (see below)
+  <out>/results.json   per-file metrics, the decision below, `passed`, and `perf` (see below).
+                       Each mode also carries `artifacts` — descriptive proxies (HNR, spectral
+                       flatness, crest, HF comb, clipping, diction HF ratio); NOT decision metrics.
   stdout               PASS or FAIL, then one line per decision metric, then one PERF line per mode
 
 Performance (block_total_ms p99, read from <dir>/<name>/blocks.csv when present):
@@ -142,6 +144,79 @@ def melspec(x):
     S=librosa.feature.melspectrogram(y=x.astype(np.float32),center=True,**MEL)
     return 10*np.log10(np.maximum(S,1e-10))
 
+# Descriptive artifact proxies (quality batch task 4, PLAN_CONTEXT §8). NOT decision
+# metrics: no pre-registered thresholds (one stage, nothing to calibrate against).
+# Timbre itself needs a speaker-embedding metric (P2 backlog); until then timbre is
+# confirmed only by blind A/B listening.
+ART_NFFT=2048; HF_LO=4000.0; HF_HI=16000.0; CLIP_LVL=0.999
+
+def hnr_frames(x,active):
+    """Median HNR (dB) over active frames: autocorrelation peak at lags 48..480
+    (100..1000 Hz at 48 kHz) on 20 ms frames / 10 ms hop, HNR = 10*log10(r/(1-r))."""
+    xp=np.pad(x,FRAME//2)
+    if len(xp)<FRAME: return None
+    W=swv(xp,FRAME)[::HOP]
+    F=np.fft.rfft(W,ART_NFFT,axis=1)
+    ac=np.fft.irfft(F*np.conj(F),axis=1)
+    r=np.clip((ac[:,48:481]/(ac[:,0]+EPS)[:,None]).max(1),0,0.999)
+    h=10*np.log10(r/(1-r)+EPS)
+    n=min(len(h),len(active)); a=active[:n]
+    return float(np.median(h[:n][a])) if a.any() else None
+
+def artifact_proxies(x,al_x,P_in,band,freqs,active,vi):
+    """Per-output descriptive diagnostics, all on the lag-aligned signal al_x except
+    crest/clipping (raw output, post-SOLA):
+      crest_factor / peak_dbfs / clip_frac / clip_runs_ge3  (|x| >= 0.999, runs >= 3);
+      hnr_db               median HNR over active frames (see hnr_frames);
+      spectral_flatness_db median librosa flatness (geometric/arithmetic mean of power
+                           spectrum) over active frames, dB;
+      hf_comb_frac         «metallic» proxy: fraction of active frames with >= 3 narrow
+                           spectral peaks in 4..16 kHz, each > band median + 10 dB, with
+                           regular spacing (std/mean of peak-frequency gaps < 0.25);
+      hf_crest_db          median max/mean power in 4..16 kHz over active frames, dB;
+      diction_hf_db        aggregate HF (4..16 kHz) energy ratio out/in on frames where
+                           the INPUT is unvoiced (pyin) and active — consonant energy
+                           preservation; ~0 dB = preserved, negative = lost;
+      diction_hf_median_db per-frame median of the same ratio; diction_frames = n.
+    """
+    out={}
+    peak=float(np.abs(x).max()); rms=float(np.sqrt((x**2).mean()))
+    out['crest_factor']=peak/max(rms,EPS); out['peak_dbfs']=20*np.log10(max(peak,EPS))
+    clipped=np.abs(x)>=CLIP_LVL
+    out['clip_frac']=float(clipped.mean())
+    d=np.diff(np.r_[False,clipped,False].astype(int))
+    out['clip_runs_ge3']=int(((np.where(d==-1)[0]-np.where(d==1)[0])>=3).sum())
+    out['hnr_db']=hnr_frames(al_x,active)
+    P_o=np.abs(librosa.stft(al_x.astype(np.float32),n_fft=ART_NFFT,hop_length=HOP))**2
+    L=min(P_o.shape[1],P_in.shape[1],len(active)); act=active[:L]
+    sf=librosa.feature.spectral_flatness(y=al_x.astype(np.float32),n_fft=ART_NFFT,hop_length=HOP)[0]
+    n=min(len(sf),L); a=act[:n]
+    out['spectral_flatness_db']=float(10*np.log10(np.median(sf[:n][a])+EPS)) if a.any() else None
+    Bo=P_o[band][:,:L]; Bi=P_in[band][:,:L]
+    med=np.median(Bo,axis=0)+EPS
+    Pk=Bo>10*med
+    loc=np.zeros_like(Pk); loc[1:-1]=Pk[1:-1]&(Bo[1:-1]>=Bo[:-2])&(Bo[1:-1]>=Bo[2:])
+    bf=freqs[band]; comb=0; crest=[]
+    for j in range(L):
+        if not act[j]: continue
+        crest.append(10*np.log10(Bo[:,j].max()/(Bo[:,j].mean()+EPS)+EPS))
+        idx=np.where(loc[:,j])[0]
+        if len(idx)>=3:
+            sp=np.diff(bf[idx])
+            if sp.mean()>0 and sp.std()/sp.mean()<0.25: comb+=1
+    na=int(act.sum())
+    out['hf_comb_frac']=comb/max(1,na)
+    out['hf_crest_db']=float(np.median(crest)) if crest else None
+    unv=(~vi[:L])&act
+    out['diction_frames']=int(unv.sum())
+    if unv.any():
+        eo=Bo[:,unv].sum(0); ei=Bi[:,unv].sum(0)
+        out['diction_hf_db']=float(10*np.log10((eo.sum()+EPS)/(ei.sum()+EPS)))
+        out['diction_hf_median_db']=float(np.median(10*np.log10((eo+EPS)/(ei+EPS))))
+    else:
+        out['diction_hf_db']=None; out['diction_hf_median_db']=None
+    return out
+
 def one(arg):
     root,a,b,name,cache,adir,bdir,block_ms,b_block_ms=arg
     blk_a=int(block_ms)*48   # samples per block at SR=48000
@@ -163,6 +238,9 @@ def one(arg):
     expected={a:(nframes//(int(block_ms)*16)-1)*blk_a, b:(nframes//(int(b_block_ms)*16)-1)*blk_b}
     al={}; mels={}; outs={}
     S_in=melspec(inp)
+    P_in=np.abs(librosa.stft(inp.astype(np.float32),n_fft=ART_NFFT,hop_length=HOP))**2
+    art_freqs=librosa.fft_frequencies(sr=SR,n_fft=ART_NFFT)
+    art_band=(art_freqs>=HF_LO)&(art_freqs<=HF_HI)
     raw={m:load(f'{root}/{d}/{name}/output.wav') for m,d in ((a,adir),(b,bdir))}
     pf={m:pyin(raw[m],2*FMIN,2*FMAX) for m in (a,b)}
     f0_lag=f0_common_lag(f_in,v_in,[pf[a],pf[b]]); res['f0_lag_ms']=f0_lag*10
@@ -214,6 +292,7 @@ def one(arg):
           'voiced_mismatch':miss,'voiced_in_frac':float(vi.mean()),'voiced_out_frac':float(vo.mean()),
           'worst_f0_win':wins[:3],'worst_f0_frames':[(i*0.01,e) for i,e in worstf],
           'mel_to_input_active':float(np.abs(mels[m][:,:L]-S_in[:,:L])[:,act2].mean()),'mel_to_input_all':float(np.abs(mels[m][:,:L]-S_in[:,:L]).mean())}
+        res['modes'][m]['artifacts']=artifact_proxies(x,al_x,P_in,art_band,art_freqs,active,v_in)
     # pair mel + pair lag
     L=min(mels[a].shape[1],mels[b].shape[1],len(active)); act=active[:L]; D=np.abs(mels[a][:,:L]-mels[b][:,:L])
     res['pair']={'mel_active':float(D[:,act].mean()),'mel_all':float(D.mean()),'worst_mel_s':float(np.where(act)[0][int(np.argmax(D[:,act].mean(0)))]*0.01) if act.any() else None,

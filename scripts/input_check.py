@@ -213,7 +213,7 @@ def main():
             target = 10 ** (-1 / 20)  # -1 dBFS peak
             g = target / peak
             copy = os.path.join(o.out, f'{name}_norm.wav')
-            sf.write(copy, (x * g).astype(np.float32), 48000)
+            sf.write(copy, (x * g).astype(np.float32), 48000, subtype='FLOAT')
             r['norm_copy'] = dict(path=copy, gain_db=float(20 * np.log10(g)),
                                   note='separate control file; TestAudio originals untouched')
         results[name] = r

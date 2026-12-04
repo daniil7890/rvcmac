@@ -50,11 +50,29 @@ REF_DIR = 'reports/quality-baseline-e725643/seed-1/cpu'
 B_DIR = 'reports/stageB-b50e550/seed1'
 
 
-def run_harness(root, binary, tag, file, protect, index, out_root, log):
+def run_harness(root, binary, tag, file, protect, index, out_root, log, skip=False):
     out = os.path.join(out_root, 'runs', tag)
     wav = os.path.join(out, 'output.wav')
     if os.path.exists(wav):
+        mj = os.path.join(out, 'metrics.json')
+        if not os.path.exists(mj):
+            print(f'ERROR: {wav} exists without metrics.json; cannot verify run parameters', file=sys.stderr)
+            sys.exit(1)
+        m = json.load(open(mj))
+        cfg = m['report']['config']
+        exp = dict(blockMs=100, extraMs=500, crossfadeMs=50, pitch=12, gateDB=-60.0,
+                   indexRatio=index, protect=protect)
+        for k, v in exp.items():
+            if abs(float(cfg[k]) - float(v)) > 1e-6:
+                print(f'ERROR: {tag}: stored {k}={cfg[k]} != expected {v}; remove {out} to re-run', file=sys.stderr)
+                sys.exit(1)
+        if cfg.get('compute') != 'CPU' or m.get('seed') != 1 or cfg.get('sourceFile') != f'{file}.wav':
+            print(f'ERROR: {tag}: stored run is not CPU/seed1/{file}.wav; remove {out} to re-run', file=sys.stderr)
+            sys.exit(1)
         return wav
+    if skip:
+        print(f'ERROR: {wav} missing (--skip-runs)', file=sys.stderr)
+        sys.exit(1)
     cmd = [binary, '--input', os.path.join(root, 'TestAudio', f'{file}.wav'),
            '--voice', 'gaechkatm', '--block', '100', '--extra', '500', '--crossfade', '50',
            '--compute', 'cpu', '--pitch', '12', '--index', str(index), '--protect', str(protect),
@@ -171,10 +189,10 @@ def main():
             variants[('combo', f)] = run_harness(root, binary, f'combo-{f}', f, 0.5, 1.0, kit, log)
     else:
         for f in ('01_normal', '04_fast', '06_whisper'):
-            variants[('p05', f)] = os.path.join(kit, 'runs', f'p05-{f}', 'output.wav')
-            variants[('i10', f)] = os.path.join(kit, 'runs', f'i10-{f}', 'output.wav')
+            variants[('p05', f)] = run_harness(root, binary, f'p05-{f}', f, 0.5, 0.75, kit, log, skip=True)
+            variants[('i10', f)] = run_harness(root, binary, f'i10-{f}', f, 0.33, 1.0, kit, log, skip=True)
         for f in ('01_normal', '03_loud'):
-            variants[('combo', f)] = os.path.join(kit, 'runs', f'combo-{f}', 'output.wav')
+            variants[('combo', f)] = run_harness(root, binary, f'combo-{f}', f, 0.5, 1.0, kit, log, skip=True)
 
     pairs = []
     for f in ('01_normal', '03_loud', '06_whisper'):
@@ -193,8 +211,10 @@ def main():
         inp = qg.load(os.path.join(root, 'TestAudio', f"{pr['file']}.wav"))
         (sa, sb), swap, meta = make_pair(qg, variants[pr['va']], variants[pr['vb']], inp, rng)
         nn = f'{i:02d}'
-        sf.write(os.path.join(kit, f'{nn}_a.wav'), sa.astype(np.float32), qg.SR)
-        sf.write(os.path.join(kit, f'{nn}_b.wav'), sb.astype(np.float32), qg.SR)
+        sf.write(os.path.join(kit, f'{nn}_a.wav'), sa.astype(np.float32), qg.SR, subtype='FLOAT')
+        sf.write(os.path.join(kit, f'{nn}_b.wav'), sb.astype(np.float32), qg.SR, subtype='FLOAT')
+        if meta['lag_conf'] < 0.5:
+            print(f"WARNING: pair {nn} ({pr['file']}) envelope lag conf {meta['lag_conf']:.2f} < 0.5 — verify the cut manually before listening", file=sys.stderr)
         label_a, label_b = (pr['vb'], pr['va']) if swap else (pr['va'], pr['vb'])
         key['pairs'][nn] = dict(category=pr['category'], file=pr['file'],
                                 a='/'.join(label_a), b='/'.join(label_b), **meta)

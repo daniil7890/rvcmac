@@ -51,6 +51,8 @@ def main():
     p.add_argument('--root', required=True)
     p.add_argument('--out', required=True)
     p.add_argument('--skip-runs', action='store_true')
+    p.add_argument('--input-check-dir', default='reports/quality-input-check',
+                   help='dir with <file>-fcpe-track.npz from scripts/input_check.py')
     o = p.parse_args()
     root = os.path.abspath(o.root)
     qg = load_mod(root, 'quality_gate')
@@ -69,7 +71,7 @@ def main():
         x, sr = sf.read(src, dtype='float64')
         y = x * g
         assert np.abs(y).max() < 0.99, 'attenuated copy must not clip'
-        sf.write(dst, y.astype(np.float32), sr)
+        sf.write(dst, y.astype(np.float32), sr, subtype='FLOAT')
         copies[tag] = dst
         print(f'copy {tag}: peak {20*np.log10(np.abs(y).max()):.2f} dBFS')
 
@@ -142,8 +144,12 @@ def main():
     for name in ('07_high', '01_normal'):
         x = qg.load(os.path.join(root, 'TestAudio', f'{name}.wav'))
         fi, vi = qg.pyin(x, qg.FMIN, qg.FMAX)
-        track = os.path.join(o.out, '..', 'quality-input-check', f'{name}-fcpe-track.npz')
-        fc = np.load(track) if os.path.exists(track) else None
+        track = os.path.join(root, o.input_check_dir, f'{name}-fcpe-track.npz')
+        if os.path.exists(track):
+            fc = np.load(track)
+        else:
+            fc = None
+            print(f'WARNING: no FCPE track at {track}; fcpe_pre_shift omitted', file=sys.stderr)
         d = {}
         for pitch in (0, 12, 24):
             ratio = 2 ** (pitch / 12.0)

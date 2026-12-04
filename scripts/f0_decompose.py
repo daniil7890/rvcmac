@@ -125,6 +125,9 @@ def main():
         e = res.pop('err_frames')
         row = dict(config=cfg, seed=s, file=f, lag_ms=res['lag_ms'],
                    lag_at_boundary=res['lag_at_boundary'])
+        if res['lag_at_boundary']:
+            print(f"WARNING: {cfg} seed{s} {f}: lag {res['lag_ms']} ms at the search boundary "
+                  f"(0..200 ms); alignment may be clipped", file=sys.stderr)
         row.update(decompose(e))
         sm = stored_median(o.root, cfg, s, f)
         if sm is not None:

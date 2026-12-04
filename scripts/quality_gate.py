@@ -150,71 +150,87 @@ def melspec(x):
 # confirmed only by blind A/B listening.
 ART_NFFT=2048; HF_LO=4000.0; HF_HI=16000.0; CLIP_LVL=0.999
 
-def hnr_frames(x,active):
-    """Median HNR (dB) over active frames: autocorrelation peak at lags 48..480
-    (100..1000 Hz at 48 kHz) on 20 ms frames / 10 ms hop, HNR = 10*log10(r/(1-r))."""
+def hnr_frames(x,mask):
+    """Median HNR (dB) over masked frames: autocorrelation peak at lags 48..480
+    (100..1000 Hz at 48 kHz) on 20 ms frames / 10 ms hop, HNR = 10*log10(r/(1-r)).
+    r clipped at 0.9999 (~40 dB ceiling)."""
     xp=np.pad(x,FRAME//2)
     if len(xp)<FRAME: return None
     W=swv(xp,FRAME)[::HOP]
     F=np.fft.rfft(W,ART_NFFT,axis=1)
     ac=np.fft.irfft(F*np.conj(F),axis=1)
-    r=np.clip((ac[:,48:481]/(ac[:,0]+EPS)[:,None]).max(1),0,0.999)
+    r=np.clip((ac[:,48:481]/(ac[:,0]+EPS)[:,None]).max(1),0,0.9999)
     h=10*np.log10(r/(1-r)+EPS)
-    n=min(len(h),len(active)); a=active[:n]
+    n=min(len(h),len(mask)); a=mask[:n]
     return float(np.median(h[:n][a])) if a.any() else None
 
-def artifact_proxies(x,al_x,P_in,band,freqs,active,vi):
-    """Per-output descriptive diagnostics, all on the lag-aligned signal al_x except
-    crest/clipping (raw output, post-SOLA):
-      crest_factor / peak_dbfs / clip_frac / clip_runs_ge3  (|x| >= 0.999, runs >= 3);
-      hnr_db               median HNR over active frames (see hnr_frames);
-      spectral_flatness_db median librosa flatness (geometric/arithmetic mean of power
-                           spectrum) over active frames, dB;
-      hf_comb_frac         «metallic» proxy: fraction of active frames with >= 3 narrow
-                           spectral peaks in 4..16 kHz, each > band median + 10 dB, with
-                           regular spacing (std/mean of peak-frequency gaps < 0.25);
-      hf_crest_db          median max/mean power in 4..16 kHz over active frames, dB;
-      diction_hf_db        aggregate HF (4..16 kHz) energy ratio out/in on frames where
-                           the INPUT is unvoiced (pyin) and active — consonant energy
-                           preservation; ~0 dB = preserved, negative = lost;
-      diction_hf_median_db per-frame median of the same ratio; diction_frames = n.
+def hf_comb(B,act,bf):
+    """Comb proxy on a band power matrix: fraction of active frames with >= 3 narrow
+    peaks > band median + 10 dB and regular spacing (std/mean of gaps < 0.25), plus the
+    median max/mean band power (dB). Natural voiced harmonics also form regular combs —
+    always read the output value against the input control column."""
+    med=np.median(B,axis=0)+EPS
+    Pk=B>10*med
+    loc=np.zeros_like(Pk); loc[1:-1]=Pk[1:-1]&(B[1:-1]>=B[:-2])&(B[1:-1]>=B[2:])
+    comb=0; crest=[]
+    for j in range(B.shape[1]):
+        if not act[j]: continue
+        crest.append(10*np.log10(B[:,j].max()/(B[:,j].mean()+EPS)+EPS))
+        idx=np.where(loc[:,j])[0]
+        if len(idx)>=3:
+            sp=np.diff(bf[idx])
+            if sp.mean()>0 and sp.std()/sp.mean()<0.25: comb+=1
+    return comb/max(1,int(act.sum())), float(np.median(crest)) if crest else None
+
+def artifact_proxies(x,al_x,P_in,band,freqs,active,vi,gain_db,n_in):
+    """Per-output descriptive diagnostics. Spectral proxies on the lag-aligned signal
+    al_x; crest/peak on al_x trimmed to the input length (leading latency silence and
+    trailing zeros excluded); clipping on the raw output (post-SOLA, whole file):
+      crest_factor / peak_dbfs       aligned, trimmed to input length;
+      clip_frac / clip_runs_ge3      raw output, |x| >= 0.999, runs >= 3;
+      hnr_db / hnr_voiced_db         median HNR over active frames / over frames where
+                                     the INPUT is voiced (unvoiced consonants excluded);
+      spectral_flatness_db           median librosa flatness over active frames, dB;
+      hf_comb_frac / hf_crest_db     «metallic» proxy on 4..16 kHz (see hf_comb);
+      hf_comb_frac_in / hf_crest_db_in  the SAME proxy on the input — control column:
+                                     natural harmonics also comb, judge out against in;
+      diction_hf_db / diction_hf_median_db  HF (4..16 kHz) energy ratio out/in on frames
+                                     where the INPUT is unvoiced and active, minus the
+                                     broadband gain_db (compensates output gain);
+                                     ~0 dB = preserved, negative = lost;
+      diction_hf_raw_db              the same aggregate ratio WITHOUT gain compensation
+                                     (the literal out/in HF preservation);
+      diction_frames                 n. Sensitive to lag drift within the 42 ms STFT
+                                     window (see lag_span_ms).
     """
     out={}
-    peak=float(np.abs(x).max()); rms=float(np.sqrt((x**2).mean()))
+    t=al_x[:min(len(al_x),n_in)]
+    peak=float(np.abs(t).max()); rms=float(np.sqrt((t**2).mean()))
     out['crest_factor']=peak/max(rms,EPS); out['peak_dbfs']=20*np.log10(max(peak,EPS))
     clipped=np.abs(x)>=CLIP_LVL
     out['clip_frac']=float(clipped.mean())
     d=np.diff(np.r_[False,clipped,False].astype(int))
     out['clip_runs_ge3']=int(((np.where(d==-1)[0]-np.where(d==1)[0])>=3).sum())
     out['hnr_db']=hnr_frames(al_x,active)
+    n=min(len(vi),len(active))
+    out['hnr_voiced_db']=hnr_frames(al_x,vi[:n]&active[:n])
     P_o=np.abs(librosa.stft(al_x.astype(np.float32),n_fft=ART_NFFT,hop_length=HOP))**2
     L=min(P_o.shape[1],P_in.shape[1],len(active)); act=active[:L]
     sf=librosa.feature.spectral_flatness(y=al_x.astype(np.float32),n_fft=ART_NFFT,hop_length=HOP)[0]
     n=min(len(sf),L); a=act[:n]
     out['spectral_flatness_db']=float(10*np.log10(np.median(sf[:n][a])+EPS)) if a.any() else None
-    Bo=P_o[band][:,:L]; Bi=P_in[band][:,:L]
-    med=np.median(Bo,axis=0)+EPS
-    Pk=Bo>10*med
-    loc=np.zeros_like(Pk); loc[1:-1]=Pk[1:-1]&(Bo[1:-1]>=Bo[:-2])&(Bo[1:-1]>=Bo[2:])
-    bf=freqs[band]; comb=0; crest=[]
-    for j in range(L):
-        if not act[j]: continue
-        crest.append(10*np.log10(Bo[:,j].max()/(Bo[:,j].mean()+EPS)+EPS))
-        idx=np.where(loc[:,j])[0]
-        if len(idx)>=3:
-            sp=np.diff(bf[idx])
-            if sp.mean()>0 and sp.std()/sp.mean()<0.25: comb+=1
-    na=int(act.sum())
-    out['hf_comb_frac']=comb/max(1,na)
-    out['hf_crest_db']=float(np.median(crest)) if crest else None
+    Bo=P_o[band][:,:L]; Bi=P_in[band][:,:L]; bf=freqs[band]
+    out['hf_comb_frac'],out['hf_crest_db']=hf_comb(Bo,act,bf)
+    out['hf_comb_frac_in'],out['hf_crest_db_in']=hf_comb(Bi,act,bf)
     unv=(~vi[:L])&act
     out['diction_frames']=int(unv.sum())
     if unv.any():
         eo=Bo[:,unv].sum(0); ei=Bi[:,unv].sum(0)
-        out['diction_hf_db']=float(10*np.log10((eo.sum()+EPS)/(ei.sum()+EPS)))
-        out['diction_hf_median_db']=float(np.median(10*np.log10((eo+EPS)/(ei+EPS))))
+        out['diction_hf_raw_db']=float(10*np.log10((eo.sum()+EPS)/(ei.sum()+EPS)))
+        out['diction_hf_db']=float(out['diction_hf_raw_db']-gain_db)
+        out['diction_hf_median_db']=float(np.median(10*np.log10((eo+EPS)/(ei+EPS))-gain_db))
     else:
-        out['diction_hf_db']=None; out['diction_hf_median_db']=None
+        out['diction_hf_raw_db']=None; out['diction_hf_db']=None; out['diction_hf_median_db']=None
     return out
 
 def one(arg):
@@ -292,7 +308,8 @@ def one(arg):
           'voiced_mismatch':miss,'voiced_in_frac':float(vi.mean()),'voiced_out_frac':float(vo.mean()),
           'worst_f0_win':wins[:3],'worst_f0_frames':[(i*0.01,e) for i,e in worstf],
           'mel_to_input_active':float(np.abs(mels[m][:,:L]-S_in[:,:L])[:,act2].mean()),'mel_to_input_all':float(np.abs(mels[m][:,:L]-S_in[:,:L]).mean())}
-        res['modes'][m]['artifacts']=artifact_proxies(x,al_x,P_in,art_band,art_freqs,active,v_in)
+        res['modes'][m]['artifacts']=artifact_proxies(x,al_x,P_in,art_band,art_freqs,active,v_in,
+                                                      res['modes'][m]['gain_db'] or 0.0,len(inp))
     # pair mel + pair lag
     L=min(mels[a].shape[1],mels[b].shape[1],len(active)); act=active[:L]; D=np.abs(mels[a][:,:L]-mels[b][:,:L])
     res['pair']={'mel_active':float(D[:,act].mean()),'mel_all':float(D.mean()),'worst_mel_s':float(np.where(act)[0][int(np.argmax(D[:,act].mean(0)))]*0.01) if act.any() else None,

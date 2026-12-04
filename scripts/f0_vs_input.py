@@ -31,7 +31,7 @@ def load_qg(root):
     return qg
 
 
-def compare(qg, wav, ref, pitch):
+def compare(qg, wav, ref, pitch, return_frames=False):
     x = qg.load(wav)
     r = qg.load(ref)
     ratio = 2 ** (pitch / 12.0)
@@ -54,13 +54,16 @@ def compare(qg, wav, ref, pitch):
     _, lag, e = best
     w = e - 1200 * np.round(e / 1200)
     ae = np.abs(e)
-    return dict(n=int(len(e)), lag_ms=lag * 10, lag_at_boundary=bool(lag == 0 or lag == 20),
-                median_abs=float(np.median(ae)), mean_abs=float(ae.mean()),
-                p95_abs=float(np.percentile(ae, 95)),
-                gt50=float((ae > 50).mean()), gt100=float((ae > 100).mean()),
-                octave=float((ae > 600).mean()),
-                wrap_median=float(np.median(np.abs(w))), wrap_mae=float(np.abs(w).mean()),
-                bias=float(np.median(e)))
+    res = dict(n=int(len(e)), lag_ms=lag * 10, lag_at_boundary=bool(lag == 0 or lag == 20),
+               median_abs=float(np.median(ae)), mean_abs=float(ae.mean()),
+               p95_abs=float(np.percentile(ae, 95)),
+               gt50=float((ae > 50).mean()), gt100=float((ae > 100).mean()),
+               octave=float((ae > 600).mean()),
+               wrap_median=float(np.median(np.abs(w))), wrap_mae=float(np.abs(w).mean()),
+               bias=float(np.median(e)))
+    if return_frames:
+        res['err_frames'] = [float(v) for v in e]
+    return res
 
 
 def main():

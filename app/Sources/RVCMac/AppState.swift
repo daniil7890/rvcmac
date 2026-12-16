@@ -376,7 +376,8 @@ final class AppState: ObservableObject {
         if let engine {
             // take the device figures before stopping: the report must not depend on
             // io.stop() preserving them (B4)
-            let device = (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs)
+            let device = (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs,
+                          engine.io.inputBufferFrames, engine.io.outputBufferFrames)
             // stop first: the worker is joined, so the report sees every block and nothing
             // competes for the recorder
             engine.stop()
@@ -653,17 +654,21 @@ final class AppState: ObservableObject {
 
     // MARK: reports
 
-    /// `device` carries the rates and latencies captured before the engine was stopped;
-    /// nil reads them live (export while running).
+    /// `device` carries the rates, latencies and buffer sizes captured before the engine was
+    /// stopped; nil reads them live (export while running).
     private func makeLiveReport(_ engine: VoiceEngine,
-                                device: (inputRate: Double, outputRate: Double, inputLatencyMs: Double, outputLatencyMs: Double)? = nil) -> (report: Report, rows: [BlockRow]) {
-        let device = device ?? (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs)
+                                device: (inputRate: Double, outputRate: Double, inputLatencyMs: Double, outputLatencyMs: Double,
+                                         inputBufferFrames: Int, outputBufferFrames: Int)? = nil) -> (report: Report, rows: [BlockRow]) {
+        let device = device ?? (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs,
+                                engine.io.inputBufferFrames, engine.io.outputBufferFrames)
         let rows = engine.sessionRows()
         let model = engine.currentModel
         let cfg = model.config
         var config = Report.ConfigInfo(compute: compute.rawValue, blockMs: cfg.blockMs, extraMs: cfg.extraMs, crossfadeMs: cfg.crossfadeMs,
                                        inputRate: device.inputRate, outputRate: device.outputRate,
                                        pitch: Int(pitch.rounded()), indexRatio: indexRatio, protect: protect, gateDB: gateDB)
+        config.inputBufferFrames = device.inputBufferFrames
+        config.outputBufferFrames = device.outputBufferFrames
         if !anonymizeReports {
             config.inputDevice = sessionInput
             config.outputDevice = sessionOutput

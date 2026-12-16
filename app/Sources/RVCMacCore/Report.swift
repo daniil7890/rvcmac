@@ -75,6 +75,11 @@ public struct Report: Codable, Sendable {
         public var sourceFile: String?
         public var realtimePacing: Bool?
         public var warmupBlocks: Int?
+        /// Core Audio buffer sizes of a live session, in frames. The queue level depends on them,
+        /// so a replay of the block times cannot be calibrated without them. nil in file reports
+        /// (no devices) and in reports saved before they were recorded.
+        public var inputBufferFrames: Int?
+        public var outputBufferFrames: Int?
         public init(compute: String, blockMs: Int, extraMs: Int, crossfadeMs: Int, inputRate: Double, outputRate: Double,
                     pitch: Int, indexRatio: Double, protect: Double, gateDB: Double) {
             self.compute = compute; self.blockMs = blockMs; self.extraMs = extraMs; self.crossfadeMs = crossfadeMs

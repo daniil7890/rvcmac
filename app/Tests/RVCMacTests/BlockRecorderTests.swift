@@ -153,4 +153,31 @@ final class BlockRecorderTests: XCTestCase {
         XCTAssertNil(decoded.resourceTrace)
         XCTAssertEqual(decoded.counters.trimEvents, 0)
     }
+
+    func testConfigBufferFramesRoundTripAndOldReportsDecodeWithoutThem() throws {
+        var config = Report.ConfigInfo(compute: "CPU", blockMs: 100, extraMs: 500, crossfadeMs: 50,
+                                       inputRate: 48000, outputRate: 48000, pitch: 12, indexRatio: 0.75,
+                                       protect: 0.33, gateDB: -60)
+        config.inputBufferFrames = 512
+        config.outputBufferFrames = 1024
+        let report = Report(kind: .live, createdAt: Date(), appVersion: "test",
+                            system: Report.SystemInfo(macOS: "14", machine: "m", chip: "c", memoryGB: 16,
+                                                      thermalStart: "nominal", thermalEnd: "nominal", lowPowerMode: false),
+                            model: Report.ModelInfo(name: "v", version: "1", sampleRate: 40000, indexVectors: nil),
+                            config: config, coldStart: nil, stages: [:], latency: nil, runs: [],
+                            counters: Report.Counters(), resources: nil, notes: [])
+        let data = try ReportMath.encoder().encode(report)
+        let decoded = try ReportMath.decoder().decode(Report.self, from: data)
+        XCTAssertEqual(decoded.config.inputBufferFrames, 512)
+        XCTAssertEqual(decoded.config.outputBufferFrames, 1024)
+
+        var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var cfg = try XCTUnwrap(obj["config"] as? [String: Any])
+        cfg.removeValue(forKey: "inputBufferFrames")
+        cfg.removeValue(forKey: "outputBufferFrames")
+        obj["config"] = cfg
+        let old = try ReportMath.decoder().decode(Report.self, from: JSONSerialization.data(withJSONObject: obj))
+        XCTAssertNil(old.config.inputBufferFrames)
+        XCTAssertNil(old.config.outputBufferFrames)
+    }
 }

@@ -1,11 +1,13 @@
 # Python
-venv/
+venv
+.venv/
 __pycache__/
 *.pyc
+*.egg-info/
 cache/
 
 # Converted models and user data
-models/
+models
 *.mlpackage/
 *.mlmodelc/
 *.index
@@ -26,7 +28,7 @@ dist/
 reports/
 profiles.json
 runtime/
-
-models/
-venv/
 TestAudio/
+
+# Local tooling
+.qoder/

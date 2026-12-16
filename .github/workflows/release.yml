@@ -1,18 +1,35 @@
 name: Release
 
-# Runs when a release is published and attaches the built app to it.
+# Runs when a release is published and attaches the built app to it. The unit tests gate the
+# artifact: a release from any commit is only built after `swift test` passes on that same commit.
 on:
   release:
     types: [published]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  test:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Unit tests
+        working-directory: app
+        run: swift test 2>&1 | tee test.log; exit ${PIPESTATUS[0]}
+
+  build:
+    needs: test
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build RVCMac.app
         env:
@@ -20,7 +37,9 @@ jobs:
         run: bash scripts/build_app.sh --release "${GITHUB_REF_NAME#v}"
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*.zip
+          # install notes are appended to the release's own description, never replace it
           body_path: .github/release-notes.md
+          append_body: true

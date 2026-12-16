@@ -38,6 +38,9 @@ public struct EngineSession: Sendable {
     /// Whether this start may still go live. False once it has been cancelled.
     public func isCurrent(_ token: Token) -> Bool { current == token && !cancelled }
 
+    /// Whether the start in flight was cancelled and is only waiting for its finish().
+    public var isCancelled: Bool { cancelled }
+
     /// Returns a token for this start, or nil if another start is still running.
     public mutating func begin() -> Token? {
         guard current == nil else { return nil }

@@ -235,14 +235,14 @@ struct ContentView: View {
             }
             HStack(spacing: 12) {
                 Button(action: { s.toggle() }) {
-                    Label(s.running ? tr("Стоп") : tr("Старт"), systemImage: s.running ? "stop.fill" : "play.fill")
+                    Label(s.canStop ? tr("Стоп") : tr("Старт"), systemImage: s.canStop ? "stop.fill" : "play.fill")
                         .frame(width: 90)
                 }
                 .keyboardShortcut(.space, modifiers: [])
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
-                .tint(s.running ? .red : .accentColor)
-                .disabled(s.busy || s.benchRunning || (!s.running && s.currentConfig == nil))
+                .tint(s.canStop ? .red : .accentColor)
+                .disabled(s.benchRunning || (!s.canStop && (s.busy || s.currentConfig == nil)))
 
                 if s.setupRunning {
                     if let f = s.setupProgress {
@@ -315,8 +315,8 @@ struct MenuBarContent: View {
             Text(String(format: tr("Задержка ≈%.0f мс · обработка %.0f мс"), s.stats.endToEnd.p50, s.stats.processMs))
         }
         Divider()
-        Button(s.running ? tr("Стоп") : tr("Старт")) { s.toggle() }
-            .disabled(s.busy || s.benchRunning || (!s.running && s.currentConfig == nil))
+        Button(s.canStop ? tr("Стоп") : tr("Старт")) { s.toggle() }
+            .disabled(s.benchRunning || (!s.canStop && (s.busy || s.currentConfig == nil)))
         Toggle("Mute", isOn: $s.muted)
         Toggle(tr("Без обработки"), isOn: $s.bypass)
         Toggle("Push-to-talk", isOn: $s.pushToTalk)

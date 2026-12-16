@@ -107,7 +107,9 @@ final class EngineSessionTests: XCTestCase {
         XCTAssertTrue(s.isCurrent(t))
         s.cancel()
         XCTAssertFalse(s.isCurrent(t))
+        XCTAssertTrue(s.isCancelled)
         XCTAssertFalse(s.finish(t, started: a, current: b))
+        XCTAssertFalse(s.isCancelled)
     }
 
     func testCancelledStartDoesNotRestartEvenWithADeviceChange() {
@@ -134,6 +136,7 @@ final class EngineSessionTests: XCTestCase {
     func testCancelWithoutAStartDoesNotTouchTheNextOne() {
         var s = EngineSession()
         s.cancel()
+        XCTAssertFalse(s.isCancelled)
         let t = s.begin()!
         XCTAssertTrue(s.isCurrent(t))
         s.noteDeviceChange()

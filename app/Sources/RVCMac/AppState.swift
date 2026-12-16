@@ -123,6 +123,8 @@ final class AppState: ObservableObject {
     @Published var running = false
     @Published var busy = false
     private var session = EngineSession()
+    /// The run button offers Stop while audio runs and while a start is still loading models.
+    var canStop: Bool { running || (session.isStarting && !session.isCancelled) }
     @Published var status = tr("Остановлено")
     @Published var lastError: String?
     @Published var stats = EngineStats()
@@ -247,7 +249,7 @@ final class AppState: ObservableObject {
     }
 
     func toggle() {
-        running ? stop() : start()
+        canStop ? stop() : start()
     }
 
     func start() {
@@ -637,7 +639,7 @@ final class AppState: ObservableObject {
         case .pushToTalk:
             pttHeld = pressed
         case .toggleRun where pressed:
-            if !busy { toggle() }
+            if !busy || canStop { toggle() }
         case .mute where pressed:
             muted.toggle()
         case .bypass where pressed:

@@ -1251,8 +1251,19 @@ A/B: все строки `blocks.csv` с конечным `block_total_ms` (по
 venv/bin/python -I scripts/quality_gate.py --root . --a stageA-b50e530 --b stageB-b50e550 \
   --adir reports/stageA-b50e530/seed1 --bdir reports/stageB-b50e550/seed1 \
   --apool reports/stageA-b50e530/seed1,reports/stageA-b50e530/seed2 \
-  --bpool reports/stageB-b50e550/seed1,reports/stageB-b50e550/seed2 --out reports/pooled-p99-AB
+  --bpool reports/stageB-b50e550/seed1,reports/stageB-b50e550/seed2 \
+  --block-ms 50 --out reports/pooled-p99-AB
 ```
+
+**Пересчёт 2026-12-16.** Первый прогон был снят без `--block-ms`, то есть с сеткой границ
+и `expected_len` для блока 100 мс, хотя прогоны b50. Пересчитано с `--block-ms 50`:
+`len_err` 2400/4800 → 0 во всех 10 файлах обоих режимов; метрики границ изменились в
+части файлов; clicks, lag_ms, f0_mae и gain_db не изменились; `passed` остался False;
+`cross_config` теперь True (`config_differs: extraMs, crossfadeMs` — стадии отличаются
+конфигурацией, и гейт это видит). Числа p99 в таблице ниже не изменились. Прежний
+`results.json` сохранён в `/tmp/rvc-audit/pooled-p99-AB.results.json.bak`; сам гейт с
+тех пор сверяет `--block-ms` и `--pitch` с `metrics.json` прогонов и падает при
+несовпадении.
 
 | Стадия | max-of-file p99, мс | n на прогон | pooled p99, мс | n pooled | Живая (A, 116.8 с) |
 |---|---|---|---|---|---|

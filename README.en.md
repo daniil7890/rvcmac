@@ -21,14 +21,14 @@ A native RVC voice changer for Apple Silicon Macs. Your voice is converted in re
 
 ### Latency in practice
 
-MacBook Air M2, "Neural Engine + GPU", output to BlackHole:
+MacBook Air M2, "Neural Engine + GPU", output to BlackHole. Live-session measurements on version 0.1.0-dev (`docs/AUDIT_030.md`, section 5.1):
 
-| Block / context / crossfade | Total latency (p50) | Block processing (p50 / p95) |
-|---|---|---|
-| 150 / 500 / 100 ms | 548 ms | ~45 ms |
-| **100 / 500 / 50 ms** | **321 ms** | 50 / 66 ms |
+| Block / context / crossfade | Total latency (p50) | Block processing (p50 / p95) | Underruns |
+|---|---|---|---|
+| 150 / 500 / 100 ms | 696 ms | 57 / 84 ms | 0 |
+| 100 / 500 / 50 ms | 321 ms | 51 / 72 ms | 9 events |
 
-Total latency is the path from sound at the microphone to sound at the output. It is made up of the algorithm (block + crossfade), processing, the output queue and device latency. Diagnostics shows the numbers for your Mac.
+The 150/500/100 session predates the reduction of the output queue to 1.5 blocks; there are no measurements on the current version. Total latency is the path from sound at the microphone to sound at the output. It is made up of the algorithm (block + crossfade), processing, the output queue and device latency. Diagnostics shows the numbers for your Mac.
 
 ## Install
 
@@ -58,7 +58,7 @@ The weights' SHA-256 is pinned in the converter and checked both after download 
 ## Quick start
 
 1. **Import…** → choose a `.pth` or `.safetensors`. A `.index` in the same folder is picked up automatically; otherwise attach it with **Index…**.
-2. **Latency:** start with 100 / 500 / 50 ms. If the model is not built for these settings yet, press **Build**.
+2. **Latency:** keep the defaults — 250 / 500 / 100 ms. If the model is not built for these settings yet, press **Build**.
 3. **Audio:** input is your microphone, output is BlackHole 2ch. In Discord or OBS pick BlackHole as the microphone.
 4. **Start.** The first run of a model takes up to a minute while the Neural Engine compiles it; after that it comes from the cache.
 
@@ -126,7 +126,7 @@ Converter from the Terminal (needs Homebrew `python@3.12`):
 ```bash
 bash scripts/setup_converter.sh ~/Downloads/voice/model.pth   # environment + first model
 venv/bin/python converter/convert.py import --model model.pth [--index added_x.index]
-venv/bin/python converter/convert.py config --name model --block-ms 100 --extra-ms 500 --crossfade-ms 50
+venv/bin/python converter/convert.py config --name model --block-ms 250 --extra-ms 500 --crossfade-ms 100
 venv/bin/python converter/convert.py index  --name model --index added_x.index
 ```
 

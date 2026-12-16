@@ -11,8 +11,8 @@ Swift + Core ML, ввод/вывод через CoreAudio HAL. Python — тол
 - Закрыто: B1 (отставание входа), B2 (autoreleasepool, утечка ~1 ГБ/мин),
   C1 (двойной движок), C2 (тайм-аут stop), B4 (экспорт не блокирует воркер),
   B5 (освобождение моделей в фоне), D1 (щелчки gate). Не переделывать.
-- Открыто: отмена загрузки кнопкой «Стоп». Затем очередь «Щелчки»:
-  A2, A3, D2, D3, D5.
+- Открыто: очередь «Щелчки»: A2, A3, D2, D3, D5. Предложения по движку и IOProc
+  из аудита — только после живого прогона на устройстве.
 
 ## Архитектура
 - app/Sources/RVCMacEngine — движок (VoicePipeline, VoiceEngine, AudioIO,
@@ -27,7 +27,7 @@ Swift + Core ML, ввод/вывод через CoreAudio HAL. Python — тол
   Обмен только через кольца RVCMacRT. SPSC не ломать.
 - Формы тензоров статические: новая конфигурация блок/контекст/кроссфейд =
   конвертация через converter/convert.py. Динамические формы не вводить.
-- Одна задача = один коммит. После каждого: cd app && swift test (55 тестов,
+- Одна задача = один коммит. После каждого: cd app && swift test (118 тестов,
   все зелёные) и swift build -c release --arch arm64.
 - Изменения движка проверять харнессом (A/B до/после), регрессии качества —
   скриптом метрик из scripts/ по TestAudio.
@@ -37,9 +37,11 @@ Swift + Core ML, ввод/вывод через CoreAudio HAL. Python — тол
 ## Команды
 - Сборка приложения: bash scripts/build_app.sh
 - Тесты: cd app && swift test   (Xcode установлен, всё локально)
-- Харнесс: swift run -c release --package-path app rvcmac-harness --help
+- Харнесс: cd app && swift run -c release rvcmac-harness --voice NAME --block 250 --extra 500 --crossfade 100 --synthetic 10 --out DIR
+  (usage печатается только при ошибке разбора аргументов, --help не поддерживается)
 
 ## Субагенты
 .claude/agents — оригиналы (rt-audio-reviewer, regression-checker,
 benchmark-runner). Рабочие копии в .qwen/agents, адаптированы под Qwen Code.
 После изменений RT-кода — прогон rt-audio-reviewer.
+

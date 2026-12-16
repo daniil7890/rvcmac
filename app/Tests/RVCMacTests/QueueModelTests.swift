@@ -200,8 +200,7 @@ final class QueueModelTests: XCTestCase {
     // The synthetic grid ran with +-1 ms jitter; the live trace has p99-p50 = 15.7 ms.
 
     private func liveAReplay() -> QueueModel.Replay {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/live-A-b50-replay.csv")
+        let url = Bundle.module.url(forResource: "live-A-b50-replay", withExtension: "csv", subdirectory: "Fixtures")!
         let lines = try! String(contentsOf: url, encoding: .utf8).split(separator: "\n")
         var t: [Double] = [], p: [Double] = []
         for l in lines where !l.hasPrefix("#") && !l.hasPrefix("block") {

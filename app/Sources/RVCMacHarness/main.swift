@@ -32,7 +32,7 @@ usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block 
   --output-buffer FRAMES          simulated output buffer (default 512)
   --runs N                        runs (default 3)
   --warmup N                      warm-up blocks (default 10)
-  --pacing realtime|fast          feed blocks in real time or back to back (default realtime)
+  --pacing realtime|fast          feed blocks in real time or back to back (default realtime; overload mode always uses a virtual clock)
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
   --home DIR                      folder holding models/ (default: searched upward from the current folder)
@@ -257,7 +257,11 @@ func runHarness(_ o: Options) throws {
     params.protect = Float(try o.double("protect", 0.33))
     params.gateDB = Float(try o.double("gate", -60))
     params.gateHysteresisDB = Float(try o.double("gate-hysteresis", Double(params.gateHysteresisDB)))
-    params.gateHoldMs = Int(try o.double("gate-hold", Double(params.gateHoldMs)))
+    let gateHold = try o.double("gate-hold", Double(params.gateHoldMs))
+    guard gateHold.isFinite, gateHold >= 0, gateHold < Double(Int.max) else {
+        throw HarnessError("--gate-hold must be a finite, non-negative number of milliseconds")
+    }
+    params.gateHoldMs = Int(gateHold)
     params.gain = Float(try o.double("gain", 1))
     params.bypass = false
 
@@ -266,11 +270,17 @@ func runHarness(_ o: Options) throws {
     let inputBuffer = try o.int("input-buffer", 512)
     let outputBuffer = try o.int("output-buffer", 512)
     let warmup = try o.int("warmup", 10)
-    let seed = UInt64(try o.int("seed", 1))
+    let seedValue = try o.int("seed", 1)
     let loopMinutes = try o.double("loop-minutes", 0)
     let runs = loopMinutes > 0 ? 1 : try o.int("runs", 3)
     guard runs >= 1 else { throw HarnessError("--runs must be at least 1") }
     guard inputBuffer > 0, outputBuffer > 0 else { throw HarnessError("buffer sizes must be positive") }
+    guard deviceRate.isFinite, deviceRate > 0, outputRate.isFinite, outputRate > 0 else {
+        throw HarnessError("sample rates must be positive")
+    }
+    guard warmup >= 0 else { throw HarnessError("--warmup must not be negative") }
+    guard seedValue >= 0 else { throw HarnessError("--seed must not be negative") }
+    let seed = UInt64(seedValue)
 
     // Input at the simulated device rate.
     let sourceName: String
@@ -363,6 +373,7 @@ func runHarness(_ o: Options) throws {
     var bitExact = true
     var nextSample = Date().addingTimeInterval(1)
     var recorded = 0
+    var skippedTotal16 = 0
 
     for run in 1...runs {
         pipeline.resetForHarness(seed: seed)
@@ -441,6 +452,7 @@ func runHarness(_ o: Options) throws {
         }
         let wall = HostTime.ms(from: runStart, to: HostTime.now()) / 1000
         monitor.sample()
+        skippedTotal16 += skipped16.value
 
         if keepAudio {
             hashes.append(sha256Hex(current[0..<outPos]))
@@ -508,22 +520,27 @@ func runHarness(_ o: Options) throws {
     var counters = Report.Counters()
     counters.blocks = rows.count
     counters.inferredBlocks = rows.filter { $0.flags.inferred }.count
-    counters.skippedInputMs = Double(skipped16.value) / 16
+    counters.skippedInputMs = Double(skippedTotal16) / 16
     counters.gatedBlocks = rows.filter { $0.flags.contains(.gated) }.count
     counters.nanBlocks = rows.filter { $0.flags.contains(.nan) }.count
     var config = Report.ConfigInfo(compute: compute.rawValue, blockMs: cfg.blockMs, extraMs: cfg.extraMs, crossfadeMs: cfg.crossfadeMs,
                                    inputRate: deviceRate, outputRate: outputRate, pitch: params.pitch,
                                    indexRatio: Double(params.indexRatio), protect: Double(params.protect), gateDB: Double(params.gateDB))
     config.sourceFile = sourceName
-    config.realtimePacing = realtime
+    // overload mode feeds blocks on a virtual clock, so no real-time pacing was applied
+    config.realtimePacing = realtime && !overloaded
     config.warmupBlocks = warmup
+    var notes = ["Offline harness: latency, underrun and queue figures are in queueModel and are calculated, not measured."]
+    if realtime && overloaded {
+        notes.append("Overload mode: --pacing realtime was not applied; blocks ran on a virtual clock.")
+    }
     let report = Report(kind: .file, createdAt: Date(), appVersion: "harness",
                         system: SystemProbe.info(thermalStart: thermalStart),
                         model: Report.ModelInfo(name: voice.name, version: voice.version, sampleRate: voice.sr, indexVectors: voice.index?.count),
                         config: config, coldStart: Report.ColdStart(loadMs: loadMs, firstBlockMs: firstBlockMs),
                         stages: ReportMath.stageDistributions(rows), latency: nil, runs: summaries,
                         counters: counters, resources: monitor.summary,
-                        notes: ["Offline harness: latency, underrun and queue figures are in queueModel and are calculated, not measured."])
+                        notes: notes)
 
     let determinism = keepAudio && runs >= 2
         ? Determinism(runs: runs, bitExact: bitExact, maxAbsDifference: maxDiff,

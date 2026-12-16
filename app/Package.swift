@@ -42,7 +42,8 @@ let package = Package(
         .testTarget(
             name: "RVCMacTests",
             dependencies: ["RVCMacRT", "RVCMacCore", "RVCMacEngine", "RVCMac"],
-            path: "Tests/RVCMacTests"
+            path: "Tests/RVCMacTests",
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

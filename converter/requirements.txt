@@ -1,13 +1,15 @@
+# Exact versions: the converter and every quality metric published from this venv were produced
+# with them, and a fresh install must reproduce the same numbers.
 torch==2.7.1
 torchaudio==2.7.1
 coremltools==9.0
-transformers>=4.45,<4.57
-huggingface_hub
-safetensors
-numpy<2.3
-scipy
-librosa
+transformers==4.56.2
+huggingface_hub==0.36.2
+safetensors==0.8.0
+numpy==2.2.6
+scipy==1.18.1
+librosa==1.0.0
 torchfcpe==0.0.4
-einops
-local-attention
-faiss-cpu
+einops==0.8.2
+local-attention==1.11.2
+faiss-cpu==1.15.1

@@ -2,7 +2,8 @@
 """Prints "<url> <sha256>" of a standalone CPython 3.12 for Apple Silicon (python-build-standalone).
 
 The app downloads exactly this file on first use and checks the hash, so the build pins both.
-Env: PYTHON_BUILD_TAG pins a release (default: latest), GITHUB_TOKEN avoids API rate limits.
+The release is pinned here, not resolved from "latest": the same commit must produce the same
+Info.plist. Env: PYTHON_BUILD_TAG overrides the pinned release, GITHUB_TOKEN avoids API rate limits.
 """
 import json
 import os
@@ -12,6 +13,8 @@ import urllib.request
 
 REPO = "astral-sh/python-build-standalone"
 NAME = re.compile(r"^cpython-3\.12\.\d+\+\d+-aarch64-apple-darwin-install_only\.tar\.gz$")
+# Bump deliberately: the URL and SHA-256 in a built app come from this release.
+PINNED_TAG = "20261215"
 
 
 def get(url, raw=False):
@@ -24,7 +27,7 @@ def get(url, raw=False):
     return data if raw else json.loads(data)
 
 
-tag = os.environ.get("PYTHON_BUILD_TAG")
+tag = os.environ.get("PYTHON_BUILD_TAG") or PINNED_TAG
 rel = get(f"https://api.github.com/repos/{REPO}/releases/" + (f"tags/{tag}" if tag else "latest"))
 assets = rel.get("assets", [])
 asset = next((a for a in assets if NAME.match(a["name"])), None)

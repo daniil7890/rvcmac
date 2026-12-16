@@ -17,18 +17,21 @@ Pairs are 6 s segments cut at the most active region of the input; the two outpu
 time-aligned by envelope cross-correlation before cutting (different configs have
 different algorithmic latency). LOUDNESS IS LEVELLED by the RMS of the active part of
 each segment to a common per-pair target (otherwise ears pick the louder one); the target
-is lowered if either side would clip. Names NN_a.wav / NN_b.wav are randomized with a
-fixed seed; the mapping lives ONLY in reports/blind-quality-key.json (separate from the
-kit) and must not be revealed in reports. README.md carries the listening protocol.
+is lowered if either side would clip. Names NN_a.wav / NN_b.wav are randomized with a fixed seed; the mapping lives ONLY in
+reports/blind-quality-key.json (separate from the kit) and must not be revealed in reports.
+README.md carries the listening protocol. The side of each pair is derived from the pair
+itself, so editing the pair list does not re-randomize the pairs that did not change. An
+existing key or a filled answers.json stops the script: a second kit would silently
+invalidate the first (--force starts over).
 
 Usage:
-  venv/bin/python -I scripts/blind_ab.py --root . [--skip-runs]
+  venv/bin/python -I scripts/blind_ab.py --root . [--skip-runs] [--force]
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
-import random
 import subprocess
 import sys
 
@@ -117,7 +120,7 @@ def pick_window(qg, inp, dur_a, dur_b, lag_s):
     return best[1], best[0]
 
 
-def make_pair(qg, wa, wb, inp, rng):
+def make_pair(qg, wa, wb, inp, swap):
     xa = qg.load(wa)
     xb = qg.load(wb)
     lag_hops, conf = qg.best_lag(qg.env(xa), qg.env(xb), -100, 800)
@@ -137,7 +140,6 @@ def make_pair(qg, wa, wb, inp, rng):
     sa = sa * 10 ** (ga / 20)
     sb = sb * 10 ** (gb / 20)
     assert np.abs(sa).max() < 0.999 and np.abs(sb).max() < 0.999
-    swap = rng.random() < 0.5
     meta = dict(segment_start_s=t0, segment_active_frac=frac, lag_ms=lag_s * 1000,
                 lag_conf=conf, rms_a_db=ra, rms_b_db=rb, target_rms_db=target,
                 gain_a_db=ga, gain_b_db=gb)
@@ -164,14 +166,35 @@ README = """# Слепой A/B: протокол прослушивания
 """
 
 
+def pair_swap(pr, idx):
+    """Which side is which, derived from the pair itself and the seed. A shared sequential rng
+    would re-randomize every later pair when the pair list is edited, silently invalidating a
+    kit that is already being listened to."""
+    ident = f"{SEED}|{idx}|{pr['category']}|{pr['file']}|{pr['va']}|{pr['vb']}"
+    return int(hashlib.sha1(ident.encode()).hexdigest()[:8], 16) / 0xFFFFFFFF < 0.5
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--root', required=True)
     p.add_argument('--skip-runs', action='store_true')
+    p.add_argument('--force', action='store_true', help='overwrite an existing key and a filled answers.json')
     o = p.parse_args()
     root = os.path.abspath(o.root)
     qg = load_qg(root)
     kit = os.path.join(root, 'reports', 'blind-quality')
+    ap = os.path.join(kit, 'answers.json')
+    kp = os.path.join(root, 'reports', 'blind-quality-key.json')
+    if not o.force:
+        if os.path.exists(ap):
+            try:
+                prev = json.load(open(ap))
+            except (OSError, ValueError):
+                prev = {}
+            if any((v or {}).get('choice') for v in prev.values()):
+                sys.exit(f'ERROR: {ap} already holds answers; a new kit would erase them (--force to start over)')
+        if os.path.exists(kp):
+            sys.exit(f'ERROR: {kp} already exists; a new kit would have a different mapping (--force to start over)')
     os.makedirs(kit, exist_ok=True)
     log = open(os.path.join(kit, 'runs.log'), 'a')
     binary = os.path.join(root, 'app', '.build', 'release', 'rvcmac-harness')
@@ -205,11 +228,10 @@ def main():
         pairs.append(dict(category='combo', file=f, va=('ref', f), vb=('combo', f)))
     pairs.append(dict(category='control', file='01_normal', va=('ref', '01_normal'), vb=('ref', '01_normal')))
 
-    rng = random.Random(SEED)
     key = dict(seed=SEED, segment_s=SEG_S, pairs={})
     for i, pr in enumerate(pairs, 1):
         inp = qg.load(os.path.join(root, 'TestAudio', f"{pr['file']}.wav"))
-        (sa, sb), swap, meta = make_pair(qg, variants[pr['va']], variants[pr['vb']], inp, rng)
+        (sa, sb), swap, meta = make_pair(qg, variants[pr['va']], variants[pr['vb']], inp, pair_swap(pr, i))
         nn = f'{i:02d}'
         sf.write(os.path.join(kit, f'{nn}_a.wav'), sa.astype(np.float32), qg.SR, subtype='FLOAT')
         sf.write(os.path.join(kit, f'{nn}_b.wav'), sb.astype(np.float32), qg.SR, subtype='FLOAT')
@@ -223,8 +245,7 @@ def main():
     with open(os.path.join(kit, 'README.md'), 'w') as fh:
         fh.write(README)
     answers = {f'{i:02d}': dict(choice=None, reason=None) for i in range(1, 13)}
-    json.dump(answers, open(os.path.join(kit, 'answers.json'), 'w'), indent=1)
-    kp = os.path.join(root, 'reports', 'blind-quality-key.json')
+    json.dump(answers, open(ap, 'w'), indent=1)
     json.dump(key, open(kp, 'w'), indent=1)
     print(f'kit: {kit} (24 wav + README + answers); key SEPARATE: {kp}')
 

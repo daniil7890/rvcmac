@@ -121,13 +121,30 @@ def main():
         if not os.path.exists(wav):
             print(f"MISSING {wav}", file=sys.stderr)
             sys.exit(1)
+        # a reused run dir must be the run this row asks for: pitch, gate, seed and input all
+        # decide the F0 comparison, so a stale dir would silently answer a different hypothesis
+        mj = os.path.join(r['dir'], 'metrics.json')
+        if not os.path.exists(mj):
+            print(f"ERROR: {wav} exists without metrics.json; cannot verify run parameters", file=sys.stderr)
+            sys.exit(1)
+        m = json.load(open(mj))
+        cfg = m['report']['config']
+        exp = dict(blockMs=100, extraMs=500, crossfadeMs=50, pitch=r['pitch'], gateDB=r['gate'],
+                   indexRatio=0.75, protect=0.33)
+        for k, v in exp.items():
+            if abs(float(cfg[k]) - float(v)) > 1e-6:
+                print(f"ERROR: {r['tag']} seed{r['seed']}: stored {k}={cfg[k]} != expected {v}; "
+                      f"remove {r['dir']} to re-run", file=sys.stderr)
+                sys.exit(1)
+        src = os.path.basename(r['input'])
+        if cfg.get('compute') != 'CPU' or m.get('seed') != r['seed'] or cfg.get('sourceFile') != src:
+            print(f"ERROR: {r['tag']} seed{r['seed']}: stored run is not CPU/seed{r['seed']}/{src}; "
+                  f"remove {r['dir']} to re-run", file=sys.stderr)
+            sys.exit(1)
         f0 = fvi.compare(qg, wav, r['ref'], r['pitch'])
         f0.update(hyp=r['hyp'], tag=r['tag'], seed=r['seed'], pitch=r['pitch'], gate=r['gate'])
-        mj = os.path.join(r['dir'], 'metrics.json')
-        if os.path.exists(mj):
-            m = json.load(open(mj))
-            f0['gated_blocks'] = m['report']['counters']['gatedBlocks']
-            f0['blocks'] = m['report']['counters']['blocks']
+        f0['gated_blocks'] = m['report']['counters']['gatedBlocks']
+        f0['blocks'] = m['report']['counters']['blocks']
         jp = os.path.join(o.out, f"f0-{r['tag']}-seed{r['seed']}.json")
         json.dump(f0, open(jp, 'w'), indent=1)
         results.append(f0)

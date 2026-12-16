@@ -27,6 +27,7 @@ import argparse
 import importlib.util
 import json
 import os
+import sys
 
 import numpy as np
 
@@ -112,6 +113,7 @@ def main():
     os.makedirs(o.out, exist_ok=True)
     rows = []
     max_dev = 0.0
+    checked = 0
     for cfg, s, f, d in runs(o.root):
         wav = os.path.join(d, 'output.wav')
         if not os.path.exists(wav):
@@ -133,6 +135,7 @@ def main():
         if sm is not None:
             dev = abs(row['median_abs'] - sm)
             max_dev = max(max_dev, dev)
+            checked += 1
             row['stored_median_dev'] = dev
         rows.append(row)
         print(f"{cfg:16s} s{s} {f:14s} med {row['median_abs']:5.1f} bias {row['bias']:6.1f} "
@@ -145,9 +148,16 @@ def main():
         sel = [r for r in rows if r['file'] == f and r['config'] in ('ref-b100e500', 'base-b80e500')]
         if sel:
             lift[f] = {c: float(np.mean([r['const_lift'][c] for r in sel])) for c in map(str, CONSTS)}
-    json.dump(dict(rows=rows, const_lift_mean_4runs=lift, stored_median_max_dev=max_dev),
+    json.dump(dict(rows=rows, const_lift_mean_4runs=lift, stored_median_max_dev=max_dev,
+                   stored_median_checked=checked),
               open(os.path.join(o.out, 'results.json'), 'w'), indent=1)
-    print(f'\nstored-median max deviation: {max_dev:.3f} cents (protocol identity check)')
+    if not checked:
+        # a check that compared nothing must not print "0.000 cents": the protocol identity is unverified
+        print('\nstored-median check NOT performed: no stored f0 JSON was found for any row, '
+              'so the protocol identity is unverified', file=sys.stderr)
+        sys.exit(2)
+    print(f'\nstored-median max deviation: {max_dev:.3f} cents over {checked} rows '
+          f'(protocol identity check)')
     for f, d in lift.items():
         best = min(d, key=d.get)
         print(f'{f}: mean median over 4 runs, raw {d["0"]:.1f}; '

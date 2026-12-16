@@ -14,7 +14,7 @@ if [[ ! -x venv/bin/python ]]; then
   "$PY" -m venv venv
 fi
 source venv/bin/activate
-python -m pip install --upgrade pip wheel
+python -m pip install --upgrade "pip==26.2.2" "wheel==0.48.0"
 pip install -r converter/requirements.txt
 python - <<'PYEOF'
 import torch, coremltools, transformers, torchfcpe

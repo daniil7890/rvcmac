@@ -13,6 +13,8 @@ Input:
   <root>/TestAudio/<name>.wav                    source files, mono 48 kHz
   <adir>/<name>/output.wav, <bdir>/<name>/output.wav   rvcmac-harness output for each source file
   --a and --b are labels. Compare modes (cpu vs ane-gpu), or a candidate against a baseline.
+  --block-ms/--b-block-ms and --pitch are verified against the runs' metrics.json (report.config):
+  a mismatch aborts, because the boundary grid, the expected length and the F0 ratio come from them.
 
 Output:
   <out>/results.json   per-file metrics, the decision below, `passed`, and `perf` (see below).
@@ -21,9 +23,9 @@ Output:
   stdout               PASS or FAIL, then one line per decision metric, then one PERF line per mode
 
 Performance (block_total_ms p99, read from <dir>/<name>/blocks.csv when present):
-  max-of-file   p99 per (file, run), maximum over them. The p99 of a 160-280 block file
-                is its 3rd-4th worst block: the maximum over 20 such estimates is noisy,
-                which is how stage A passed offline at 39.1 and failed live at 40.6.
+  max-of-file   p99 per (file, run), maximum over them. With n = 160..280 blocks the p99 of
+                one file sits between its 2nd and 5th worst block: the maximum over 20 such
+                estimates is noisy, which is how stage A passed offline at 39.1 and failed live at 40.6.
   pooled        p99 over all blocks of all runs: one estimate on the whole sample.
   Both are printed with their n; neither changes `passed` (the p99 budget is applied by hand).
   --apool/--bpool take comma-separated run dirs to pool more runs into the perf sample
@@ -42,7 +44,7 @@ Definitions are in the functions below and are printed by the report.
 """
 import argparse, csv, json, os, sys, warnings, hashlib
 from concurrent.futures import ProcessPoolExecutor
-import numpy as np, soundfile as sf, librosa
+import numpy as np, soundfile as sf, librosa, scipy
 from scipy.signal import correlate, resample_poly
 from scipy.stats import t as student_t
 from numpy.lib.stride_tricks import sliding_window_view as swv
@@ -116,26 +118,30 @@ def frames_rms(x):
     x=np.pad(x,FRAME//2); w=swv(x,FRAME)[::HOP]; return np.sqrt((w*w).mean(1))
 
 CACHE=os.environ.get('PYIN_CACHE')
+# every parameter that changes the F0 track belongs in the key, or a changed constant or an
+# upgraded librosa silently answers from a stale cache
+_PYIN_KEY=repr((F0_FRAME,F0_HOP16,PYIN_RES,16000,True,librosa.__version__,scipy.__version__)).encode()
 def pyin(x,lo,hi):
     if CACHE:
-        k=hashlib.sha1(x.tobytes()+repr((lo,hi)).encode()).hexdigest(); p=f'{CACHE}/{k}.npz'
+        k=hashlib.sha1(x.tobytes()+repr((lo,hi)).encode()+_PYIN_KEY).hexdigest(); p=f'{CACHE}/{k}.npz'
         if os.path.exists(p):
             z=np.load(p); return z['f'],z['v']
-        f,v=_pyin(x,lo,hi); np.savez(p+'.tmp.npz',f=f,v=v); os.replace(p+'.tmp.npz',p); return f,v
+        os.makedirs(CACHE,exist_ok=True)
+        f,v=_pyin(x,lo,hi); tmp=f'{p}.{os.getpid()}.tmp.npz'; np.savez(tmp,f=f,v=v); os.replace(tmp,p); return f,v
     return _pyin(x,lo,hi)
 def _pyin(x,lo,hi):
     y=resample_poly(x,1,3)
     f,v,_=librosa.pyin(y,fmin=lo,fmax=hi,sr=16000,frame_length=F0_FRAME,hop_length=F0_HOP16,resolution=PYIN_RES,center=True)
     return f,v.astype(bool)
 
-def f0_common_lag(fi,vi,fouts):
+def f0_common_lag(fi,vi,fouts,ratio=2.0):
     """Per-file F0 alignment, same for both modes: lag in 0..200 ms (10 ms step) minimising the mean over modes of median|e|."""
     best=None
     for lag in range(0,21):
         v=[]
         for fo,vo in fouts:
             n=min(len(fi),len(fo)-lag); k=vi[:n]&vo[lag:lag+n]
-            v.append(np.median(np.abs(1200*np.log2(fo[lag:lag+n][k]/(2*fi[:n][k])))) if k.sum()>=20 else 1e9)
+            v.append(np.median(np.abs(1200*np.log2(fo[lag:lag+n][k]/(ratio*fi[:n][k])))) if k.sum()>=20 else 1e9)
         c=float(np.mean(v))
         if best is None or c<best[0]: best=(c,lag)
     return best[1]
@@ -234,12 +240,13 @@ def artifact_proxies(x,al_x,P_in,band,freqs,active,vi,gain_db,n_in):
     return out
 
 def one(arg):
-    root,a,b,name,cache,adir,bdir,block_ms,b_block_ms=arg
+    root,a,b,name,cache,adir,bdir,block_ms,b_block_ms,pitch=arg
     blk_a=int(block_ms)*48   # samples per block at SR=48000
     blk_b=int(b_block_ms)*48
+    ratio=2**(float(pitch)/12)   # the converter's pitch shift, as an F0 ratio
     inp=load(f'{root}/TestAudio/{name}.wav'); ein=env(inp)
     c_path=f'{cache}/{name}.npz'
-    res={'name':name,'in_len':len(inp),'block_ms':int(block_ms),'b_block_ms':int(b_block_ms),'modes':{}}
+    res={'name':name,'in_len':len(inp),'block_ms':int(block_ms),'b_block_ms':int(b_block_ms),'pitch':float(pitch),'modes':{}}
     # control
     ci=clicks(inp); pos_in,rb_in=boundary(inp,block=blk_a)
     res['input']={'clicks':len(ci[K]),'clicks_K':{str(k):len(v) for k,v in ci.items()},'bound_clicks':int(sum(any(abs(e[0]-p)<=BOUND_W for p in pos_in) for e in ci[K])),'bound_jumps':int((rb_in>=JUMP_K).sum()),'rms_db':float(db((inp**2).mean())),'dur_s':len(inp)/SR}
@@ -258,8 +265,8 @@ def one(arg):
     art_freqs=librosa.fft_frequencies(sr=SR,n_fft=ART_NFFT)
     art_band=(art_freqs>=HF_LO)&(art_freqs<=HF_HI)
     raw={m:load(f'{root}/{d}/{name}/output.wav') for m,d in ((a,adir),(b,bdir))}
-    pf={m:pyin(raw[m],2*FMIN,2*FMAX) for m in (a,b)}
-    f0_lag=f0_common_lag(f_in,v_in,[pf[a],pf[b]]); res['f0_lag_ms']=f0_lag*10
+    pf={m:pyin(raw[m],ratio*FMIN,ratio*FMAX) for m in (a,b)}
+    f0_lag=f0_common_lag(f_in,v_in,[pf[a],pf[b]],ratio); res['f0_lag_ms']=f0_lag*10
     for m in (a,b):
         blk=blk_a if m==a else blk_b
         x=raw[m]; outs[m]=x
@@ -280,7 +287,7 @@ def one(arg):
         f_o,v_o=pf[m][0][f0_lag:],pf[m][1][f0_lag:]
         M=min(len(f_in),len(f_o)); fi,vi,fo,vo=f_in[:M],v_in[:M],f_o[:M],v_o[:M]
         both=vi&vo&np.isfinite(fi)&np.isfinite(fo)
-        err=np.full(M,np.nan); err[both]=1200*np.log2(fo[both]/(2*fi[both]))
+        err=np.full(M,np.nan); err[both]=1200*np.log2(fo[both]/(ratio*fi[both]))
         d=np.diff(err); de=d[np.isfinite(d)]
         w=np.full(M,np.nan); w[both]=err[both]-1200*np.round(err[both]/1200)   # octave-folded error, cents
         dw=np.diff(w); dw=dw[np.isfinite(dw)]; dw=dw-1200*np.round(dw/1200)
@@ -340,7 +347,7 @@ def perf(dirs, names):
 
 # metric: (key getter, floor, two_sided)
 DECISION=[('clicks',lambda m:m['clicks'],1.0,False),('bound_clicks',lambda m:m['bound_clicks'],1.0,False),('bound_jumps',lambda m:m['bound_jumps'],1.0,False),
- ('len_err_abs',lambda m:abs(m['len_err']),1.0,False),('gaps',lambda m:len(m['gaps']),1.0,False),('lag_span_ms',lambda m:m['lag_span_ms'] or 0.0,2.0,False),
+ ('len_err_abs',lambda m:abs(m['len_err']),1.0,False),('gaps',lambda m:len(m['gaps']),1.0,False),('lag_span_ms',lambda m:float('nan') if m['lag_span_ms'] is None else m['lag_span_ms'],2.0,False),
  ('gain_db',lambda m:m['gain_db'],0.5,True),
  ('f0_mae',lambda m:m['f0_mae'],5.0,False),('f0_gt50',lambda m:m['f0_gt50'],0.005,False),('jitter_err',lambda m:m['jitter_err'],5.0,False),('voiced_mismatch',lambda m:m['voiced_mismatch'],0.01,False)]
 
@@ -354,19 +361,44 @@ def decide(results,a,b):
         allpass&=ok; out.append(dict(metric=key,mean_A=float(A.mean()),mean_B=float(B.mean()),mean_d=float(d.mean()),sd_d=float(d.std(ddof=1)),stat=float(stat),margin=float(margin),sd_B=float(B.std(ddof=1)),max_d=float(d.max()),min_d=float(d.min()),ok=bool(ok),single_file_violations=viol,two_sided=two,per_file_d=[float(x) for x in d]))
     return out,allpass
 
+CONFIG_KEYS=('blockMs','extraMs','crossfadeMs','compute','pitch','indexRatio','protect','gateDB','inputRate','outputRate','realtimePacing','warmupBlocks')
+
+def run_config(d,name):
+    """The harness config a run dir was produced with (its metrics.json), or None when absent."""
+    try:
+        with open(f'{d}/{name}/metrics.json') as fh: return json.load(fh)['report']['config']
+    except (OSError,KeyError,TypeError,ValueError): return None
+
 def main():
     p=argparse.ArgumentParser(); p.add_argument('--root',required=True); p.add_argument('--a',default='cpu'); p.add_argument('--b',default='ane-gpu'); p.add_argument('--out',required=True); p.add_argument('--jobs',type=int,default=4); p.add_argument('--adir',required=True); p.add_argument('--bdir',required=True); p.add_argument('--block-ms',type=int,default=100,help='block size of mode A outputs; sets its boundary grid and expected length (default 100)'); p.add_argument('--b-block-ms',type=int,default=None,help='block size of mode B outputs (default: same as --block-ms)')
+    p.add_argument('--pitch',type=float,default=12.0,help='pitch shift of the outputs in semitones (default 12); the F0 metrics compare the output against the input raised by it')
     p.add_argument('--apool',default=None,help='comma-separated run dirs pooled for the p99 of mode A (default: --adir)')
     p.add_argument('--bpool',default=None,help='comma-separated run dirs pooled for the p99 of mode B (default: --bdir)'); o=p.parse_args()
     bms=o.b_block_ms if o.b_block_ms is not None else o.block_ms
     os.makedirs(o.out,exist_ok=True); names=sorted(f[:-4] for f in os.listdir(f'{o.root}/TestAudio') if f.endswith('.wav'))
-    with ProcessPoolExecutor(o.jobs) as ex: res=list(ex.map(one,[(o.root,o.a,o.b,n,o.out,o.adir,o.bdir,o.block_ms,bms) for n in names]))
+    # The boundary grid, the expected length and the F0 ratio are derived from --block-ms/--pitch.
+    # A run made with other settings would be measured on the wrong grid, so refuse instead of
+    # reporting numbers that look fine (a b50 run analysed as b100 gives len_err on every file).
+    cfgs={}
+    for label,d,bm in ((o.a,o.adir,o.block_ms),(o.b,o.bdir,bms)):
+        c=run_config(d,names[0])
+        if c is None: print(f'NOTE: {label}: no metrics.json under {d}; --block-ms/--pitch not verified'); continue
+        cfgs[label]=c
+        if int(c['blockMs'])!=int(bm): sys.exit(f'ERROR: {label} runs are blockMs {c["blockMs"]}, not {bm}: the boundary grid and the expected length would be wrong')
+        if abs(float(c['pitch'])-float(o.pitch))>1e-6: sys.exit(f'ERROR: {label} runs are pitch {c["pitch"]}, not {o.pitch}: every F0 metric would be wrong')
+    for label,d,bm in ((o.a,o.apool or o.adir,o.block_ms),(o.b,o.bpool or o.bdir,bms)):
+        for x in [y for y in d.split(',') if y]:
+            c=run_config(x,names[0])
+            if c is not None and int(c['blockMs'])!=int(bm): print(f'NOTE: pool {x} is blockMs {c["blockMs"]}, not {bm}: its p99 mixes block sizes')
+    with ProcessPoolExecutor(o.jobs) as ex: res=list(ex.map(one,[(o.root,o.a,o.b,n,o.out,o.adir,o.bdir,o.block_ms,bms,o.pitch) for n in names]))
     dec,ok=decide(res,o.a,o.b)
-    cross=bms!=o.block_ms
+    cross=bms!=o.block_ms; differs=[]
+    if len(cfgs)==2: differs=[k for k in CONFIG_KEYS if cfgs[o.a].get(k)!=cfgs[o.b].get(k)]
+    if differs: cross=True
     pf={m:perf([x for x in d.split(',') if x],names) for m,d in ((o.a,o.apool or o.adir),(o.b,o.bpool or o.bdir))}
-    json.dump(dict(results=res,decision=dec,passed=bool(ok),cross_config=cross,perf=pf),open(f'{o.out}/results.json','w'),indent=1)
+    json.dump(dict(results=res,decision=dec,passed=bool(ok),cross_config=cross,config_differs=differs,pitch=o.pitch,perf=pf),open(f'{o.out}/results.json','w'),indent=1)
     print('PASS' if ok else 'FAIL')
-    if cross: print('NOTE: cross-config comparison (different block sizes) — the difference verdict is NOT a gate; use absolute per-file thresholds')
+    if cross: print('NOTE: cross-config comparison ('+', '.join(differs or ['block size'])+') — the difference verdict is NOT a gate; use absolute per-file thresholds')
     for d in dec: print({k:(round(v,3) if isinstance(v,float) else v) for k,v in d.items() if k!='per_file_d'})
     for m,v in pf.items():
         if v is None: print(f'PERF {m}: no blocks.csv with a finite block_total_ms under the run dirs'); continue

@@ -23,6 +23,7 @@ public struct EngineSession: Sendable {
     private var current: Token?
     private var nextID: UInt64 = 0
     private var pendingDeviceChange = false
+    private var cancelled = false
 
     public init() {}
 
@@ -34,6 +35,9 @@ public struct EngineSession: Sendable {
         return source === engine
     }
 
+    /// Whether this start may still go live. False once it has been cancelled.
+    public func isCurrent(_ token: Token) -> Bool { current == token && !cancelled }
+
     /// Returns a token for this start, or nil if another start is still running.
     public mutating func begin() -> Token? {
         guard current == nil else { return nil }
@@ -41,6 +45,7 @@ public struct EngineSession: Sendable {
         let token = Token(id: nextID)
         current = token
         pendingDeviceChange = false
+        cancelled = false
         return token
     }
 
@@ -49,13 +54,23 @@ public struct EngineSession: Sendable {
         if isStarting { pendingDeviceChange = true }
     }
 
+    /// Abandons the start in flight: it may no longer go live and will not ask for a restart.
+    /// It still occupies the session until its finish() arrives, so no second start overlaps its load.
+    public mutating func cancel() {
+        guard current != nil else { return }
+        cancelled = true
+        pendingDeviceChange = false
+    }
+
     /// Ends a start. `started` is nil when no engine came up. Returns true if the caller should restart once.
     @discardableResult
     public mutating func finish(_ token: Token, started: Devices?, current now: Devices) -> Bool {
         guard token == current else { return false }
+        let mayRestart = !cancelled && pendingDeviceChange
         current = nil
-        defer { pendingDeviceChange = false }
-        guard pendingDeviceChange, let started else { return false }
+        cancelled = false
+        pendingDeviceChange = false
+        guard mayRestart, let started else { return false }
         return started != now
     }
 }

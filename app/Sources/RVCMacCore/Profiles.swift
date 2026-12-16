@@ -31,16 +31,34 @@ public struct Profile: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// Profiles live in one JSON file so they are easy to back up or edit by hand.
+public enum ProfileStoreError: LocalizedError {
+    case unreadable(URL, String)
+    public var errorDescription: String? {
+        switch self {
+        case let .unreadable(url, why): return "\(url.lastPathComponent): \(why)"
+        }
+    }
+}
+
 public final class ProfileStore {
     public let url: URL
     public init(url: URL) { self.url = url }
 
-    public func load() -> [Profile] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([Profile].self, from: data)) ?? []
+    /// Empty when there is no file yet; throws when the file exists but cannot be read or decoded.
+    /// A decode failure must never look like "no profiles": the caller decides what to do with the file.
+    public func load() throws -> [Profile] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch { throw ProfileStoreError.unreadable(url, error.localizedDescription) }
+        do { return try JSONDecoder().decode([Profile].self, from: data) }
+        catch { throw ProfileStoreError.unreadable(url, error.localizedDescription) }
     }
 
     public func save(_ profiles: [Profile]) throws {
+        // never replace a file this store cannot read (hand edit, a newer schema): the next save
+        // would turn a decode failure into silently deleted profiles
+        _ = try load()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]

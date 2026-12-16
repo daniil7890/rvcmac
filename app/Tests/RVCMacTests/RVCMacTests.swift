@@ -112,16 +112,28 @@ final class ProfileTests: XCTestCase {
     func testStoreRoundTrip() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("rvcmac-\(UUID().uuidString)/profiles.json")
         let store = ProfileStore(url: url)
-        XCTAssertTrue(store.load().isEmpty)
+        XCTAssertTrue(try store.load().isEmpty)
         let p = Profile(name: "Стрим", voice: "neo", blockMs: 150, extraMs: 500, crossfadeMs: 100, compute: "ANE",
                         pitch: 4, gateDB: -55, gain: 1, indexRatio: 0.6, protect: 0.33)
         try store.save([p])
-        XCTAssertEqual(store.load(), [p])
+        XCTAssertEqual(try store.load(), [p])
         var q = p
         q.pitch = 7
         XCTAssertFalse(p.needsReload(comparedTo: q))
         q.blockMs = 120
         XCTAssertTrue(p.needsReload(comparedTo: q))
+    }
+
+    func testUnreadableFileIsNeverOverwritten() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rvcmac-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("profiles.json")
+        let broken = "[{\"name\": \"Стрим\"}]"   // a profile without the fields the schema needs
+        try broken.write(to: url, atomically: true, encoding: .utf8)
+        let store = ProfileStore(url: url)
+        XCTAssertThrowsError(try store.load())
+        XCTAssertThrowsError(try store.save([]))          // saving would have replaced the file with []
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), broken)
     }
 }
 

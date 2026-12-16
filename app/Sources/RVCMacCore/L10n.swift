@@ -37,6 +37,8 @@ public enum Loc {
             "Stopped",
         "Дождись окончания бенчмарка.":
             "Wait for the benchmark to finish.",
+        "Дождись окончания текущей операции.":
+            "Wait for the current operation to finish.",
         "Нет выбранного голоса — импортируй модель.":
             "No voice selected — import a model.",
         "Для этих настроек задержки модель ещё не сконвертирована.":
@@ -81,6 +83,10 @@ public enum Loc {
             "Voice switch: %@",
         "Профили: %@":
             "Profiles: %@",
+        "Профили не прочитаны (%@). Файл сохранён как %@.":
+            "Profiles could not be read (%@). The file was kept as %@.",
+        "Профили не прочитаны (%@); переименовать файл не удалось (%@), сохранение профилей заблокировано.":
+            "Profiles could not be read (%@); renaming the file failed (%@), saving profiles is blocked.",
         "В профиле «%@» голос %@, но его нет в библиотеке.":
             "Profile “%@” uses voice %@, which is not in the library.",
         "Профиль «%@» меняет задержку или вычисления — перезапуск.":

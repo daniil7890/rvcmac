@@ -234,7 +234,7 @@ private struct BenchmarkPanel: View {
                     } else {
                         Button(tr("Запустить бенчмарк")) { s.runBenchmark() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(s.running || s.currentConfig == nil)
+                            .disabled(s.running || s.busy || s.currentConfig == nil)
                     }
                     Text(s.benchProgress).foregroundStyle(.secondary)
                     Spacer()

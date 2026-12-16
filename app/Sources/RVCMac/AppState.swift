@@ -159,7 +159,7 @@ final class AppState: ObservableObject {
     init() {
         refreshDevices()
         refreshVoices()
-        profiles = profileStore.load()
+        loadProfiles()
         loadHotkeys()  // didSet registers them
         HotkeyManager.shared.onEvent = { [weak self] action, pressed in
             Task { @MainActor in self?.hotkey(action, pressed: pressed) }
@@ -273,8 +273,10 @@ final class AppState: ObservableObject {
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard granted else {
                 await MainActor.run {
-                    self.status = tr("Нет доступа к микрофону")
-                    self.appendLog(tr("Разреши микрофон: Системные настройки → Конфиденциальность → Микрофон → RVCMac."))
+                    if self.session.isCurrent(token) {
+                        self.status = tr("Нет доступа к микрофону")
+                        self.appendLog(tr("Разреши микрофон: Системные настройки → Конфиденциальность → Микрофон → RVCMac."))
+                    }
                     self.finishStart(token, started: nil)
                 }
                 return
@@ -286,11 +288,22 @@ final class AppState: ObservableObject {
                 // AppState outlives the engine, so releases from the engine's deinit are logged too
                 engine.releaser.log = { [weak self] s in Task { @MainActor in self?.appendLogStamped(s) } }
                 let loadTime = Date().timeIntervalSince(t0)
-                await MainActor.run { self.status = tr("Прогрев моделей…") }
+                await MainActor.run { if self.session.isCurrent(token) { self.status = tr("Прогрев моделей…") } }
                 let warmMs = try engine.prepare(outputRate: AudioDevices.sampleRate(output.id))
                 await MainActor.run {
+                    guard self.session.isCurrent(token) else {
+                        // Stop was pressed while the models were loading: this engine must never go live
+                        engine.stop()
+                        self.finishStart(token, started: nil)
+                        return
+                    }
                     var started: EngineSession.Devices?
-                    engine.onStats = { s in Task { @MainActor in self.receive(s) } }
+                    engine.onStats = { [weak engine] s in
+                        Task { @MainActor in
+                            guard EngineSession.isCurrent(engine, engine: self.engine) else { return }   // late stats from a released engine
+                            self.receive(s)
+                        }
+                    }
                     engine.onError = { [weak engine] msg in Task { @MainActor in self.fail(msg, from: engine) } }
                     engine.onModelSwitched = { name, ms in
                         Task { @MainActor in self.appendLog(String(format: tr("Голос переключён на %@ за %.0f мс (с ожиданием границы блока)."), name, ms)) }
@@ -328,9 +341,11 @@ final class AppState: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    self.status = tr("Ошибка загрузки модели")
-                    self.lastError = error.localizedDescription
-                    self.appendLog(trf("Модель: %@", "\(error.localizedDescription)"))
+                    if self.session.isCurrent(token) {
+                        self.status = tr("Ошибка загрузки модели")
+                        self.lastError = error.localizedDescription
+                        self.appendLog(trf("Модель: %@", "\(error.localizedDescription)"))
+                    }
                     self.finishStart(token, started: nil)
                 }
             }
@@ -355,6 +370,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        session.cancel()   // a start still loading must not go live after this
         if let engine {
             // take the device figures before stopping: the report must not depend on
             // io.stop() preserving them (B4)
@@ -528,6 +544,27 @@ final class AppState: ObservableObject {
         persistProfiles()
     }
 
+    private func loadProfiles() {
+        do {
+            profiles = try profileStore.load()
+        } catch {
+            // a file the store cannot read must survive: move it aside instead of letting the next
+            // save overwrite it, and say where it went
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let aside = profileStore.url.deletingLastPathComponent()
+                .appendingPathComponent("profiles.corrupt-\(stamp).json")
+            do {
+                try FileManager.default.moveItem(at: profileStore.url, to: aside)
+                appendLog(trf("Профили не прочитаны (%@). Файл сохранён как %@.",
+                              "\(error.localizedDescription)", "\(aside.lastPathComponent)"))
+            } catch let moveError {
+                appendLog(trf("Профили не прочитаны (%@); переименовать файл не удалось (%@), сохранение профилей заблокировано.",
+                              "\(error.localizedDescription)", "\(moveError.localizedDescription)"))
+            }
+            profiles = []
+        }
+    }
+
     private func persistProfiles() {
         do { try profileStore.save(profiles) } catch { appendLog(trf("Профили: %@", "\(error.localizedDescription)")) }
     }
@@ -697,6 +734,7 @@ final class AppState: ObservableObject {
 
     func runBenchmark() {
         guard !running else { appendLog(tr("Останови обработку: бенчмарк и live-режим делят Neural Engine.")); return }
+        guard !busy else { appendLog(tr("Дождись окончания текущей операции.")); return }
         guard let voice = currentVoice, let cfg = currentConfig else { appendLog(tr("Выбери голос с собранной конфигурацией.")); return }
         var options = BenchmarkOptions()
         options.sourceURL = benchFile

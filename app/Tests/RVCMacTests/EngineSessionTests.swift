@@ -100,4 +100,43 @@ final class EngineSessionTests: XCTestCase {
         XCTAssertTrue(s.isStarting)
         XCTAssertTrue(s.finish(new, started: a, current: b))
     }
+
+    func testCancelledStartNeverGoesLive() {
+        var s = EngineSession()
+        let t = s.begin()!
+        XCTAssertTrue(s.isCurrent(t))
+        s.cancel()
+        XCTAssertFalse(s.isCurrent(t))
+        XCTAssertFalse(s.finish(t, started: a, current: b))
+    }
+
+    func testCancelledStartDoesNotRestartEvenWithADeviceChange() {
+        var s = EngineSession()
+        let t = s.begin()!
+        s.noteDeviceChange()
+        s.cancel()
+        s.noteDeviceChange()   // an event after the cancel must not revive the start
+        XCTAssertFalse(s.finish(t, started: a, current: b))
+    }
+
+    func testCancelledStartStillBlocksANewStartUntilItFinishes() {
+        var s = EngineSession()
+        let t = s.begin()!
+        s.cancel()
+        XCTAssertNil(s.begin())
+        XCTAssertTrue(s.isStarting)
+        s.finish(t, started: nil, current: a)
+        XCTAssertFalse(s.isStarting)
+        let next = s.begin()!
+        XCTAssertTrue(s.isCurrent(next))
+    }
+
+    func testCancelWithoutAStartDoesNotTouchTheNextOne() {
+        var s = EngineSession()
+        s.cancel()
+        let t = s.begin()!
+        XCTAssertTrue(s.isCurrent(t))
+        s.noteDeviceChange()
+        XCTAssertTrue(s.finish(t, started: a, current: b))
+    }
 }

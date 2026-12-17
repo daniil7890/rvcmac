@@ -144,6 +144,9 @@ final class AppState: ObservableObject {
     private let benchCancel = AtomicInt(0)
 
     private var engine: VoiceEngine?
+    /// The teardown of the last stopped engine: the worker join and the device stop run off main
+    /// (C4), and the session report is built when they are done. A start waits for it.
+    private var teardown: Task<Void, Never>?
     private var converter: Process?
     private var sessionInput = ""
     private var sessionOutput = ""
@@ -271,7 +274,11 @@ final class AppState: ObservableObject {
         status = tr("Загрузка моделей (первый раз Neural Engine компилирует их до минуты)…")
         let units = compute.units
         let computeName = compute.rawValue
+        let pending = teardown
         Task.detached(priority: .userInitiated) {
+            // a teardown in flight still holds the device and the old worker: wait for it off main, so
+            // a slow one neither freezes the UI nor overlaps this start (C2/C4)
+            await pending?.value
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard granted else {
                 await MainActor.run {
@@ -378,16 +385,34 @@ final class AppState: ObservableObject {
             // io.stop() preserving them (B4)
             let device = (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs,
                           engine.io.inputBufferFrames, engine.io.outputBufferFrames)
-            // stop first: the worker is joined, so the report sees every block and nothing
-            // competes for the recorder
-            engine.stop()
-            lastSession = makeLiveReport(engine, device: device)
-            if let r = lastSession?.report { appendLog(summaryLine(r)) }
+            // the worker join and the device teardown can block for seconds (a hung inference, a dead
+            // device), so they run off main (C4); the report is built once they are done, so it still
+            // sees every block and nothing competes for the recorder
+            teardown = Task { @MainActor [weak self] in
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    engine.stop { c.resume() }
+                }
+                guard let self else { return }
+                self.lastSession = self.makeLiveReport(engine, device: device)
+                if let r = self.lastSession?.report { self.appendLog(self.summaryLine(r)) }
+                self.teardown = nil
+            }
         }
         engine = nil
         running = false
         pttHeld = false
         status = tr("Остановлено")
+    }
+
+    /// Quit once the teardown is done: the device is released and the session summary reaches the
+    /// log before the process goes away.
+    func quit() {
+        stop()
+        let pending = teardown
+        Task { @MainActor in
+            await pending?.value
+            NSApp.terminate(nil)
+        }
     }
 
     /// Dev-only: force the device buffer size (UserDefaults keys "inputBufferFrames" /
@@ -715,9 +740,16 @@ final class AppState: ObservableObject {
     var canExportSession: Bool { engine != nil || lastSession != nil }
 
     func exportSessionReport() {
-        let snapshot = engine.map { makeLiveReport($0) } ?? lastSession
-        guard let snapshot else { appendLog(tr("Нет данных сессии — запусти обработку.")); return }
+        let pending = teardown
+        let live = engine
         Task.detached(priority: .utility) {
+            // a teardown in flight must finish first: its report is the session being exported
+            await pending?.value
+            let snapshot = await MainActor.run { live.map { self.makeLiveReport($0) } ?? self.lastSession }
+            guard let snapshot else {
+                await MainActor.run { self.appendLog(tr("Нет данных сессии — запусти обработку.")) }
+                return
+            }
             do {
                 let url = try ReportStore.save(snapshot.report, rows: snapshot.rows)
                 await MainActor.run {

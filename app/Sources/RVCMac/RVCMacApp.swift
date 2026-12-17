@@ -330,7 +330,7 @@ struct MenuBarContent: View {
         Button(tr("Открыть RVCMac")) { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
         Button(tr("Диагностика")) { openWindow(id: "diagnostics"); NSApp.activate(ignoringOtherApps: true) }
         Divider()
-        Button(tr("Выйти")) { s.stop(); NSApp.terminate(nil) }
+        Button(tr("Выйти")) { s.quit() }
     }
 }
 

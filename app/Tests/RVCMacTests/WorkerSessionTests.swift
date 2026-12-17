@@ -68,6 +68,24 @@ final class WorkerSessionTests: XCTestCase {
         XCTAssertTrue(exited.withLock { $0 })
     }
 
+    func testJoinFromTheTeardownQueue() {
+        let s = WorkerSession()
+        let w = s.begin()
+        let exited = OSAllocatedUnfairLock(initialState: false)
+        Thread {
+            usleep(50_000)
+            exited.withLock { $0 = true }
+            w.done.signal()
+        }.start()
+        let joined = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            s.join()
+            joined.signal()
+        }
+        XCTAssertEqual(joined.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(exited.withLock { $0 })
+    }
+
     func testLateSignalFromAnOldSessionDoesNotEndTheNewJoin() {
         let s = WorkerSession()
         let old = s.begin()

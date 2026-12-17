@@ -487,6 +487,8 @@ public enum Loc {
             "not set",
         "Поток обработки не завершился за 3 с":
             "The processing thread did not finish within 3 s",
+        "Предыдущая сессия ещё останавливается":
+            "The previous session is still stopping",
         "Переключение на лету требует одинаковых настроек задержки":
             "Live switching needs the same latency settings",
         "Ошибка инференса: %@":

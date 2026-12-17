@@ -5,19 +5,22 @@ import os
 /// token and completion signal: the worker runs only while its token is current, and its
 /// exit signal is private to the session. A late exit from an old session can therefore
 /// neither keep running into a new session nor satisfy the new session's stop().
-/// Main thread only, except `isCurrent` and `end(token:)`, which the worker calls.
+/// Thread-agnostic: the teardown queue joins the worker off main (C4).
 package final class WorkerSession {
-    private let state = OSAllocatedUnfairLock(initialState: (running: false, token: UInt64(0)))
-    private var done: DispatchSemaphore?
+    private struct State {
+        var running = false
+        var token: UInt64 = 0
+        var done: DispatchSemaphore?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
     /// Begins a new session. The previous worker, if any, must already be joined.
     package func begin() -> (token: UInt64, done: DispatchSemaphore) {
-        assert(Thread.isMainThread)
         let done = DispatchSemaphore(value: 0)
-        self.done = done
         let token = state.withLock { s -> UInt64 in
+            s.done = done
             s.running = true
             s.token += 1
             return s.token
@@ -32,7 +35,6 @@ package final class WorkerSession {
 
     /// Asks the worker to exit at the next block boundary.
     package func end() {
-        assert(Thread.isMainThread)
         state.withLock { $0.running = false }
     }
 
@@ -45,10 +47,14 @@ package final class WorkerSession {
     /// via `onSlow`, but the join still completes: returning with the worker alive would
     /// let it write into rings that the next start() resets (C2). A worker that never
     /// exits blocks the caller forever, so every worker exit path must signal.
+    /// May run on any thread: the session's signal is taken once, under the lock.
     package func join(timeout: DispatchTimeInterval = .seconds(3), onSlow: () -> Void = {}) {
-        assert(Thread.isMainThread)
+        let done = state.withLock { s -> DispatchSemaphore? in
+            let d = s.done
+            s.done = nil
+            return d
+        }
         guard let done else { return }
-        self.done = nil
         if done.wait(timeout: .now() + timeout) == .timedOut {
             onSlow()
             done.wait()

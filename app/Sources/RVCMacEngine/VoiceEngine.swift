@@ -47,6 +47,7 @@ package final class VoiceEngine {
     private var activeModel: LoadedVoice
     private var thread: Thread?
     private let session = WorkerSession()
+    private let teardown = TeardownGate()
     package let releaser = ModelReleaser(label: "RVCMac.modelRelease")
     private let paramsLock = OSAllocatedUnfairLock(initialState: EngineParams())
     private let swapLock = OSAllocatedUnfairLock(uncheckedState: (ModelState, UInt64)?.none)
@@ -122,6 +123,12 @@ package final class VoiceEngine {
     }
 
     package func start(input: AudioDeviceID, output: AudioDeviceID) throws {
+        // io.start() resets the rings a worker of a teardown still in flight may write into (C2),
+        // and waiting for that teardown here would block the caller for as long as it runs (C4)
+        guard !teardown.isBusy else {
+            throw NSError(domain: "RVCMac", code: 21,
+                          userInfo: [NSLocalizedDescriptionKey: tr("Предыдущая сессия ещё останавливается")])
+        }
         stop()
         try io.start(input: input, output: output)
         let pipeline: VoicePipeline
@@ -161,13 +168,34 @@ package final class VoiceEngine {
         t.start()
     }
 
+    /// Blocks the caller until the worker has exited and the device is stopped (C2). Tools, tests
+    /// and start()'s defensive call use this; the UI must not — a hung inference or a dead device
+    /// blocks it for seconds or forever (C4). See `stop(onStopped:)`.
     package func stop() {
         session.end()
-        // the worker finishes its current block (at most one inference) and exits;
-        // a slow exit is reported, but stop() still joins the worker (C2)
-        session.join { onError?(tr("Поток обработки не завершился за 3 с")) }
         thread = nil
-        io.stop()
+        teardown.runAndWait {
+            joinWorker()
+            io.stop()
+        }
+    }
+
+    /// Ends the session and tears the device down off the caller; `onStopped` runs on the main queue
+    /// once the worker has exited and the device is stopped, so a report built there sees every
+    /// block. A slow exit is now reported to a UI that is free to receive it (C4/NOTE-1).
+    package func stop(onStopped: @escaping () -> Void) {
+        session.end()
+        thread = nil
+        teardown.run({
+            self.joinWorker()
+            self.io.stop()
+        }, onDone: onStopped)
+    }
+
+    private func joinWorker() {
+        // the worker finishes its current block (at most one inference) and exits; a slow exit is
+        // reported, but the join still completes (C2)
+        session.join { onError?(tr("Поток обработки не завершился за 3 с")) }
     }
 
     /// Prepares the new voice off the worker thread (call from a background task), then hands it over.

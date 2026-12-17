@@ -285,6 +285,68 @@ final class QueueModelTests: XCTestCase {
             XCTAssertTrue(r.blocks.allSatisfy { $0.queueLevelMs.isNaN })
             XCTAssertFalse(QueueModel.Calibration(queueP50Ms: 10, trims: 0, underruns: 0).evaluate(r).calibrated)
         }
+        // the same for callback counts that go backwards: the clock was reset mid-session
+        let anchors = finished.map { $0 - 5 }
+        let counts = (0..<50).map { $0 == 30 ? 0 : $0 + 1 }
+        let r = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished, callbackAnchorsMs: anchors,
+                                                   callbackCounts: counts), config: config)
+        XCTAssertTrue(r.blocks.allSatisfy { $0.queueLevelMs.isNaN })
+    }
+
+    // MARK: - Callback counts: a stalled device keeps its timestamp grid but skips callbacks.
+
+    /// 1 frame = 1 ms, a 4-frame device buffer, 10-frame blocks.
+    private func stallConfig() -> QueueModel.Config {
+        QueueModel.Config(blockMs: 10, inputRate: 1000, inputBufferFrames: 1, outputRate: 1000, outputBufferFrames: 4,
+                          blockOut: 10, prefill: 5, maxFill: 100)
+    }
+
+    func testCallbackCountsKeepAStalledDeviceFromReadingTheRingDown() {
+        let c = stallConfig()
+        let times = [Double](repeating: 0, count: 6)
+        // The device ran two callbacks, stalled while its clock went on (the anchors jump 52 ms),
+        // and ran one more before the fourth block was written.
+        let finished = [10.0, 20, 30, 64, 74, 84]
+        let anchors = [8.0, 8, 8, 60, 68, 76]
+        let counts = [2, 2, 2, 3, 5, 7]
+        let r = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished,
+                                                    callbackAnchorsMs: anchors, callbackCounts: counts), config: c)
+        // three blocks queued and one callback's worth read since: 30 - 4 frames
+        assertLevels(r, [0, 10, 20, 26, 28, 30])
+        XCTAssertEqual(r.underrunEvents, 0)
+        XCTAssertEqual(r.trimEvents, 0)
+        // without the counts the replay fills the stall from the timestamps and reads the ring down
+        let inferred = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished,
+                                                           callbackAnchorsMs: anchors), config: c)
+        XCTAssertGreaterThan(inferred.underrunEvents, 0)
+        XCTAssertNotEqual(inferred.blocks[3].queueLevelMs, r.blocks[3].queueLevelMs)
+    }
+
+    func testCallbackCountsSurviveABurstOfCallbacks() {
+        let c = stallConfig()
+        let times = [Double](repeating: 0, count: 4)
+        // three callbacks ran between the writes of blocks 1 and 2, in a gap of one buffer: the
+        // device caught up after a hitch, and the replay must read what ran, not what the gap holds
+        let finished = [10.0, 20, 30, 40]
+        let anchors = [8.0, 8, 12, 16]
+        let counts = [2, 2, 5, 8]
+        let r = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished,
+                                                    callbackAnchorsMs: anchors, callbackCounts: counts), config: c)
+        assertLevels(r, [0, 10, 8, 6])
+        XCTAssertEqual(r.underrunEvents, 0)
+        // the grid stays ordered in time even though the callbacks outnumber the gap
+        let trace = r.queueTrace.map(\.tMs)
+        XCTAssertEqual(trace, trace.sorted())
+        let inferred = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished,
+                                                           callbackAnchorsMs: anchors), config: c)
+        assertLevels(inferred, [0, 10, 16, 22])
+    }
+
+    private func assertLevels(_ r: QueueModel.Result, _ want: [Double], file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(r.blocks.count, want.count, file: file, line: line)
+        for (got, expected) in zip(r.blocks.map(\.queueLevelMs), want) {
+            XCTAssertEqual(got, expected, accuracy: 1e-9, file: file, line: line)
+        }
     }
 
     // MARK: - Replay of a recorded session (live A, 116.8 s) and the calibration gate.
@@ -418,5 +480,46 @@ final class QueueModelTests: XCTestCase {
         let blind = QueueModel.Calibration(queueP50Ms: nil, trims: trims, underruns: underruns).evaluate(r)
         XCTAssertFalse(blind.calibrated)
         XCTAssertEqual(blind.failed, ["queueP50Ms"])
+    }
+
+    // MARK: - A recorded session with measured callback counts (headless live, 2026-12-17).
+
+    /// report live-20261217-125636: the real engine on the built-in speakers, 600 blocks, the input fed
+    /// into its input ring from files. The session's own counters: 2 trims / 270 frames, 3 underruns / 538.
+    private func headlessSession() -> (replay: QueueModel.Replay, levels: [Double]) {
+        let url = Bundle.module.url(forResource: "live-headless-b50-replay", withExtension: "csv", subdirectory: "Fixtures")!
+        let lines = try! String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        var t: [Double] = [], p: [Double] = [], levels: [Double] = [], anchors: [Double] = [], counts: [Int] = []
+        for l in lines where !l.hasPrefix("#") && !l.hasPrefix("block") {
+            let f = l.split(separator: ",").map { Double($0)! }
+            t.append(f[1]); p.append(f[2]); levels.append(f[3]); anchors.append(f[4]); counts.append(Int(f[5]))
+        }
+        return (QueueModel.Replay(processingMs: p, finishedMs: t, callbackAnchorsMs: anchors, callbackCounts: counts), levels)
+    }
+
+    /// b50_e550_c30 at 44.1 kHz with 512-frame buffers on both sides: blockOut 2205, prefill 1102, maxFill 3307.
+    private func headlessConfig() -> QueueModel.Config {
+        QueueModel.Config(blockMs: 50, inputRate: 44100, inputBufferFrames: 512, outputRate: 44100, outputBufferFrames: 512,
+                          blockOut: 2205, prefill: 1102, maxFill: 3307)
+    }
+
+    func testReplayOfTheHeadlessSessionWithMeasuredCallbackCountsIsCalibrated() {
+        let s = headlessSession()
+        let r = QueueModel.replay(s.replay, config: headlessConfig())
+        let v = QueueModel.Calibration(queueP50Ms: Distribution.of(s.levels).p50, trims: 2, underruns: 3).evaluate(r)
+        for m in v.metrics {
+            print(String(format: "CALIBRATION headless: %@ live %.2f model %.2f deviation %.1f%%",
+                         m.name, m.live, m.model, m.deviation * 100))
+        }
+        XCTAssertTrue(v.calibrated)
+        XCTAssertEqual(r.trimEvents, 2)
+        XCTAssertEqual(r.trimFrames, 270)
+        XCTAssertEqual(r.underrunEvents, 3)
+        XCTAssertEqual(r.underrunFrames, 538)
+        // the model reproduces the measured ring block by block, not only its median
+        XCTAssertEqual(r.blocks.count, 600)
+        for (got, want) in zip(r.blocks.map(\.queueLevelMs), s.levels) {
+            XCTAssertEqual(got, want, accuracy: 1e-3)
+        }
     }
 }

@@ -243,14 +243,14 @@ public enum ReportMath {
     public static func csv(_ rows: [BlockRow]) -> String {
         var s = "run,block,t_sec,gated,bypass,model_switch,warmup,"
         s += Stage.allCases.map { $0.key + "_ms" }.joined(separator: ",")
-        s += ",pipeline_ms,algorithmic_ms,end_to_end_ms,sola_offset,queue_level_ms,callback_anchor_ms\n"
+        s += ",pipeline_ms,algorithmic_ms,end_to_end_ms,sola_offset,queue_level_ms,callback_anchor_ms,callback_count\n"
         func f(_ v: Double) -> String { v.isFinite ? String(format: "%.3f", v) : "" }
         for r in rows {
             let flags = [BlockFlags.gated, .bypass, .modelSwitch, .warmup].map { r.flags.contains($0) ? "1" : "0" }
             s += "\(r.run),\(r.index),\(f(r.t)),\(flags.joined(separator: ",")),"
             s += r.stages.map(f).joined(separator: ",")
             s += ",\(f(r.pipelineMs)),\(f(r.algorithmicMs)),\(f(r.endToEndMs)),\(r.solaOffset)"
-            s += ",\(f(r.queueLevelMs)),\(f(r.callbackAnchorMs))\n"
+            s += ",\(f(r.queueLevelMs)),\(f(r.callbackAnchorMs)),\(r.callbackCount.isFinite ? String(Int(r.callbackCount)) : "")\n"
         }
         return s
     }

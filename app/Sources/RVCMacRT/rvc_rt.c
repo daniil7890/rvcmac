@@ -127,7 +127,7 @@ void rvc_clock_publish(rvc_clock *c, uint64_t position, uint64_t host_time) {
     atomic_store_explicit(&c->seq, s + 2, memory_order_release);
 }
 
-int rvc_clock_read(const rvc_clock *cc, uint64_t *position, uint64_t *host_time) {
+int rvc_clock_read(const rvc_clock *cc, uint64_t *position, uint64_t *host_time, uint64_t *publishes) {
     rvc_clock *c = (rvc_clock *)cc;
     for (int i = 0; i < 64; i++) {
         uint32_t s1 = atomic_load_explicit(&c->seq, memory_order_acquire);
@@ -140,6 +140,8 @@ int rvc_clock_read(const rvc_clock *cc, uint64_t *position, uint64_t *host_time)
         if (s1 == s2) {
             *position = p;
             *host_time = h;
+            // every publish leaves the sequence even and two higher, so it counts them
+            if (publishes) *publishes = s1 / 2;
             return 1;
         }
     }

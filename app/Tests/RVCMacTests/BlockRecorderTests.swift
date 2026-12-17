@@ -184,18 +184,20 @@ final class BlockRecorderTests: XCTestCase {
     func testRowsCarryTheQueueLevelAndCallbackAnchor() {
         let r = BlockRecorder(capacity: 4)
         r.append(run: 0, t: 0.1, flags: [], stages: StageTimes(), algorithmicMs: 0, solaOffset: 0,
-                 queueLevelMs: 42.5, callbackAnchorMs: 97.25)
+                 queueLevelMs: 42.5, callbackAnchorMs: 97.25, callbackCount: 1234)
         r.append(run: 0, t: 0.2, flags: [], stages: StageTimes(), algorithmicMs: 0, solaOffset: 0)
         let rows = r.rows()
         XCTAssertEqual(rows[0].queueLevelMs, 42.5)
         XCTAssertEqual(rows[0].callbackAnchorMs, 97.25)
+        XCTAssertEqual(rows[0].callbackCount, 1234)
         // file runs and sessions recorded before the telemetry measure neither
         XCTAssertTrue(rows[1].queueLevelMs.isNaN)
         XCTAssertTrue(rows[1].callbackAnchorMs.isNaN)
+        XCTAssertTrue(rows[1].callbackCount.isNaN)
         let csv = ReportMath.csv(rows).split(separator: "\n")
-        XCTAssertTrue(csv[0].hasSuffix("sola_offset,queue_level_ms,callback_anchor_ms"))
-        XCTAssertTrue(csv[1].hasSuffix(",42.500,97.250"))
-        XCTAssertTrue(csv[2].hasSuffix(",,"))
+        XCTAssertTrue(csv[0].hasSuffix("sola_offset,queue_level_ms,callback_anchor_ms,callback_count"))
+        XCTAssertTrue(csv[1].hasSuffix(",42.500,97.250,1234"))
+        XCTAssertTrue(csv[2].hasSuffix(",0,,,"))
         XCTAssertEqual(ReportMath.latency(rows, deviceInputMs: 0, deviceOutputMs: 0).queueLevel?.p50, 42.5)
         XCTAssertNil(ReportMath.latency([rows[1]], deviceInputMs: 0, deviceOutputMs: 0).queueLevel)
     }

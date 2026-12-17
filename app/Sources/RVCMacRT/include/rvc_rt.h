@@ -48,7 +48,11 @@ rvc_clock *rvc_clock_create(void);
 void rvc_clock_destroy(rvc_clock *clock);
 void rvc_clock_publish(rvc_clock *clock, uint64_t position, uint64_t host_time);
 /// Returns 1 and fills the outputs when a consistent pair is available, 0 otherwise.
-int rvc_clock_read(const rvc_clock *clock, uint64_t *position, uint64_t *host_time);
+/// `publishes` (optional) receives how many times the clock has been published, this pair
+/// included: for a clock published once per callback that is the number of callbacks that have
+/// run, which tells how many callbacks actually happened between two reads — the timestamps
+/// alone cannot, a device that stalls keeps its grid but skips callbacks.
+int rvc_clock_read(const rvc_clock *clock, uint64_t *position, uint64_t *host_time, uint64_t *publishes);
 void rvc_clock_reset(rvc_clock *clock);
 
 // ---------------------------------------------------------------------------

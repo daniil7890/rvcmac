@@ -32,9 +32,11 @@ package final class HostClock {
     package init() { ptr = rvc_clock_create()! }
     deinit { rvc_clock_destroy(ptr) }
     package func publish(position: UInt64, hostTime: UInt64) { rvc_clock_publish(ptr, position, hostTime) }
-    package func read() -> (position: UInt64, hostTime: UInt64)? {
-        var p: UInt64 = 0, h: UInt64 = 0
-        return rvc_clock_read(ptr, &p, &h) == 1 ? (p, h) : nil
+    /// `publishes` counts the publishes so far, this pair included: for a clock published once per
+    /// callback it is the number of callbacks that have run.
+    package func read() -> (position: UInt64, hostTime: UInt64, publishes: UInt64)? {
+        var p: UInt64 = 0, h: UInt64 = 0, n: UInt64 = 0
+        return rvc_clock_read(ptr, &p, &h, &n) == 1 ? (p, h, n) : nil
     }
     package func reset() { rvc_clock_reset(ptr) }
 }
@@ -105,7 +107,9 @@ package final class AudioIO {
     /// where the latency anchor above is deliberately not republished (it would claim the paused read
     /// position plays at a time it does not). One read gives the worker a consistent pair — the read
     /// position after the last completed callback and that callback's host time — which places the
-    /// worker's next write on the device's callback grid.
+    /// worker's next write on the device's callback grid. The same read carries how many callbacks
+    /// have published it: a device that stalls keeps its timestamp grid but skips callbacks, so only
+    /// the count says how many callbacks ran between two writes.
     package let callbackClock = HostClock()
 
     /// Output stays silent until this many samples are queued (prevents stutter at start).

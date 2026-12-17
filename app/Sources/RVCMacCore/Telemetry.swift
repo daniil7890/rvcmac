@@ -83,14 +83,19 @@ public struct BlockRow: Sendable {
     /// the write (NaN when unknown). It places the device's callbacks against the writes, which a
     /// replay cannot derive from the block times alone.
     public var callbackAnchorMs: Double
+    /// How many output callbacks had completed when the block was written, this anchor's callback
+    /// included (NaN when unknown). A replay needs it to know how many callbacks ran between two
+    /// writes: a device that stalls keeps its timestamp grid but skips callbacks, and the timestamps
+    /// alone would have the replay invent the missing ones.
+    public var callbackCount: Double
 }
 
 /// Fixed-capacity block log: storage is allocated once, appending never allocates.
 /// Not thread-safe; the owner guards it.
 public final class BlockRecorder {
     private static let stageCount = Stage.allCases.count
-    // per-block fields: run, index, t, flags, stages..., pipeline, e2e, algorithmic, offset, level, anchor
-    private static let fields = 4 + stageCount + 6
+    // per-block fields: run, index, t, flags, stages..., pipeline, e2e, algorithmic, offset, level, anchor, callback count
+    private static let fields = 4 + stageCount + 7
     private var storage: [Double]
     public let capacity: Int
     /// Total blocks appended (can exceed capacity: the oldest are then overwritten).
@@ -106,7 +111,7 @@ public final class BlockRecorder {
     /// Returns an id usable with `setLatency` while the block is still stored.
     @discardableResult
     public func append(run: Int, t: Double, flags: BlockFlags, stages: StageTimes, algorithmicMs: Double, solaOffset: Int,
-                       queueLevelMs: Double = .nan, callbackAnchorMs: Double = .nan) -> Int {
+                       queueLevelMs: Double = .nan, callbackAnchorMs: Double = .nan, callbackCount: Double = .nan) -> Int {
         let id = total
         let base = (id % capacity) * Self.fields
         storage[base] = Double(run)
@@ -121,6 +126,7 @@ public final class BlockRecorder {
         storage[tail + 3] = Double(solaOffset)
         storage[tail + 4] = queueLevelMs
         storage[tail + 5] = callbackAnchorMs
+        storage[tail + 6] = callbackCount
         total += 1
         return id
     }
@@ -175,7 +181,8 @@ public final class BlockRecorder {
                                 stages: Array(storage[(base + 4)..<(base + 4 + stageCount)]),
                                 pipelineMs: storage[tail], endToEndMs: storage[tail + 1],
                                 algorithmicMs: storage[tail + 2], solaOffset: Int(storage[tail + 3]),
-                                queueLevelMs: storage[tail + 4], callbackAnchorMs: storage[tail + 5]))
+                                queueLevelMs: storage[tail + 4], callbackAnchorMs: storage[tail + 5],
+                                callbackCount: storage[tail + 6]))
         }
         return out
     }

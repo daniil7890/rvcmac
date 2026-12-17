@@ -180,12 +180,24 @@ final class RingBufferTests: XCTestCase {
     func testClock() {
         let c = rvc_clock_create()!
         defer { rvc_clock_destroy(c) }
-        var p: UInt64 = 0, h: UInt64 = 0
-        XCTAssertEqual(rvc_clock_read(c, &p, &h), 0)
+        var p: UInt64 = 0, h: UInt64 = 0, n: UInt64 = 0
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, &n), 0)
         rvc_clock_publish(c, 480, 123_456)
-        XCTAssertEqual(rvc_clock_read(c, &p, &h), 1)
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, &n), 1)
         XCTAssertEqual(p, 480)
         XCTAssertEqual(h, 123_456)
+        XCTAssertEqual(n, 1)
+        rvc_clock_publish(c, 960, 234_567)
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, &n), 1)
+        XCTAssertEqual(p, 960)
+        XCTAssertEqual(n, 2)
+        rvc_clock_reset(c)
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, &n), 0)
+        rvc_clock_publish(c, 1, 2)
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, &n), 1)
+        XCTAssertEqual(n, 1)
+        // the count is optional: a reader that does not need it passes NULL
+        XCTAssertEqual(rvc_clock_read(c, &p, &h, nil), 1)
         XCTAssertGreaterThan(rvc_host_delta_ms(0, rvc_host_now()), 0)
     }
 }

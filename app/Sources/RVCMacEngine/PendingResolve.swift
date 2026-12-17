@@ -9,7 +9,7 @@ package enum PendingResolve {
         case wait
     }
 
-    package static func decide(clock: (position: UInt64, hostTime: UInt64)?, trims: Int, lastTrims: Int) -> Decision {
+    package static func decide(clock: (position: UInt64, hostTime: UInt64, publishes: UInt64)?, trims: Int, lastTrims: Int) -> Decision {
         guard let clock else { return .wait }
         if trims != lastTrims { return .discard }
         return .resolve(position: clock.position, hostTime: clock.hostTime)

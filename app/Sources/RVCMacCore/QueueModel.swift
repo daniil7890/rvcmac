@@ -61,12 +61,21 @@ public enum QueueModel {
         /// replay runs on that grid and its level is comparable block by block. nil: the model
         /// builds an ideal grid from `callbackPhaseMs` and the level is only as good as that phase.
         public var callbackAnchorsMs: [Double]?
-        public init(processingMs: [Double], finishedMs: [Double], callbackAnchorsMs: [Double]? = nil) {
+        /// How many output callbacks had completed at each block's write, the anchor's callback
+        /// included. The gap between two anchors says how many buffers the device's clock advanced,
+        /// not how many callbacks ran: a device that stalls at start-up keeps its timestamp grid and
+        /// skips callbacks, and a replay that fills the gap from the timestamps reads the ring down
+        /// by callbacks that never happened. With counts the grid is measured, not inferred.
+        public var callbackCounts: [Int]?
+        public init(processingMs: [Double], finishedMs: [Double], callbackAnchorsMs: [Double]? = nil,
+                    callbackCounts: [Int]? = nil) {
             precondition(processingMs.count == finishedMs.count, "Replay needs one finish time per block")
             precondition(callbackAnchorsMs.map { $0.count == processingMs.count } ?? true,
                          "Replay needs one callback anchor per block")
+            precondition(callbackCounts.map { $0.count == processingMs.count } ?? true,
+                         "Replay needs one callback count per block")
             self.processingMs = processingMs; self.finishedMs = finishedMs
-            self.callbackAnchorsMs = callbackAnchorsMs
+            self.callbackAnchorsMs = callbackAnchorsMs; self.callbackCounts = callbackCounts
         }
     }
 
@@ -114,7 +123,7 @@ public enum QueueModel {
             finished[b] = previousEnd
         }
         return simulate(processingMs: processingMs, capture: capture, finished: finished, inputWait: inputWait,
-                        anchors: nil, config: c)
+                        anchors: nil, counts: nil, config: c)
     }
 
     /// Replays recorded block times through the same output rules (prefill, trim, underrun).
@@ -124,7 +133,8 @@ public enum QueueModel {
         var capture = [Double](repeating: 0, count: n)
         for b in 0..<n { capture[b] = r.finishedMs[b] - r.processingMs[b] }
         return simulate(processingMs: r.processingMs, capture: capture, finished: r.finishedMs,
-                        inputWait: [Double](repeating: .nan, count: n), anchors: r.callbackAnchorsMs, config: c)
+                        inputWait: [Double](repeating: .nan, count: n), anchors: r.callbackAnchorsMs,
+                        counts: r.callbackCounts, config: c)
     }
 
     /// One output callback of a replay: when it runs and how many blocks have been written by then.
@@ -140,12 +150,34 @@ public enum QueueModel {
     /// one callback later in reality; the telemetry paired the level with the anchor, so the replay
     /// applies it one callback earlier. The buffer period is the nominal one: a drift between the
     /// input and output clocks shows up as a fractional step, which the rounding absorbs into the count.
-    private static func recordedGrid(_ anchors: [Double], bufMs: Double) -> [Callback] {
+    ///
+    /// With `counts` the number of callbacks in a window is measured instead of inferred from the
+    /// gap. They are placed on the device's lattice ending at the anchor, which is where they fall
+    /// when a device stalls and then resumes; the level only needs how many ran, not when. A device
+    /// that runs more callbacks than the gap holds (a catch-up burst) would put them before the
+    /// previous callback, so they are kept one buffer apart at least.
+    private static func recordedGrid(_ anchors: [Double], counts: [Int]?, bufMs: Double) -> [Callback] {
         var out: [Callback] = []
         var prev = anchors[0] + bufMs
         out.append(Callback(tMs: prev, written: 1))
         for b in 1..<anchors.count {
             let apply = anchors[b] + bufMs
+            if let counts {
+                // callbacks between the previous block's anchor and this one's, this anchor included;
+                // the first of them is the previous block's applying callback, already in `out`
+                let ran = max(0, counts[b] - counts[b - 1])
+                if ran == 0 { out[out.count - 1].written = b + 1; continue }   // same callback as the previous block
+                var last = out[out.count - 1].tMs
+                for j in 1..<ran {
+                    let t = max(apply - Double(ran - j) * bufMs, last + bufMs)
+                    out.append(Callback(tMs: t, written: b))
+                    last = t
+                }
+                let t = max(apply, last + bufMs)
+                out.append(Callback(tMs: t, written: b + 1))
+                prev = t
+                continue
+            }
             if apply - prev < 0.5 * bufMs {
                 out[out.count - 1].written = b + 1   // written before the same callback as the previous block
                 continue
@@ -159,7 +191,7 @@ public enum QueueModel {
     }
 
     private static func simulate(processingMs: [Double], capture: [Double], finished: [Double],
-                                 inputWait: [Double], anchors: [Double]?, config c: Config) -> Result {
+                                 inputWait: [Double], anchors: [Double]?, counts: [Int]?, config c: Config) -> Result {
         let n = processingMs.count
         var blocks = [Block](repeating: Block(inputWaitMs: 0, outputQueueMs: .nan, pipelineMs: .nan, queueLevelMs: .nan), count: n)
         for b in 0..<n { blocks[b].inputWaitMs = inputWait[b] }
@@ -173,13 +205,14 @@ public enum QueueModel {
               capture.allSatisfy({ $0.isFinite }), finished.allSatisfy({ $0.isFinite }),
               zip(finished, finished.dropFirst()).allSatisfy({ $0.0 <= $0.1 }),
               anchors?.allSatisfy({ $0.isFinite }) ?? true,
-              anchors.map({ zip($0, $0.dropFirst()).allSatisfy { $0.0 <= $0.1 } }) ?? true
+              anchors.map({ zip($0, $0.dropFirst()).allSatisfy { $0.0 <= $0.1 } }) ?? true,
+              counts.map({ zip($0, $0.dropFirst()).allSatisfy { $0.0 <= $0.1 } }) ?? true
         else { result.blocks = blocks; return result }
 
         // Output callbacks, one per device buffer.
         let frames = c.outputBufferFrames
         let bufMs = Double(frames) / c.outputRate * 1000
-        let recorded = anchors.map { recordedGrid($0, bufMs: bufMs) }
+        let recorded = anchors.map { recordedGrid($0, counts: counts, bufMs: bufMs) }
         var read = 0
         var written = 0     // blocks fully written so far
         var resolved = 0    // blocks already played or given up on

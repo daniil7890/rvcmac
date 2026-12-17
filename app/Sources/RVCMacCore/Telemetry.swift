@@ -75,14 +75,22 @@ public struct BlockRow: Sendable {
     public var endToEndMs: Double   // pipeline + algorithmic + device latency (NaN if unknown)
     public var algorithmicMs: Double
     public var solaOffset: Int
+    /// Level of the output ring just before this block was written, in ms (NaN when there is no
+    /// output ring: file runs). The queue model predicts the same quantity, so a replay can be
+    /// checked against a live session block by block.
+    public var queueLevelMs: Double
+    /// Host time (ms since the session started) of the last output callback that completed before
+    /// the write (NaN when unknown). It places the device's callbacks against the writes, which a
+    /// replay cannot derive from the block times alone.
+    public var callbackAnchorMs: Double
 }
 
 /// Fixed-capacity block log: storage is allocated once, appending never allocates.
 /// Not thread-safe; the owner guards it.
 public final class BlockRecorder {
     private static let stageCount = Stage.allCases.count
-    // per-block fields: run, index, t, flags, stages..., pipeline, e2e, algorithmic, offset
-    private static let fields = 4 + stageCount + 4
+    // per-block fields: run, index, t, flags, stages..., pipeline, e2e, algorithmic, offset, level, anchor
+    private static let fields = 4 + stageCount + 6
     private var storage: [Double]
     public let capacity: Int
     /// Total blocks appended (can exceed capacity: the oldest are then overwritten).
@@ -97,7 +105,8 @@ public final class BlockRecorder {
 
     /// Returns an id usable with `setLatency` while the block is still stored.
     @discardableResult
-    public func append(run: Int, t: Double, flags: BlockFlags, stages: StageTimes, algorithmicMs: Double, solaOffset: Int) -> Int {
+    public func append(run: Int, t: Double, flags: BlockFlags, stages: StageTimes, algorithmicMs: Double, solaOffset: Int,
+                       queueLevelMs: Double = .nan, callbackAnchorMs: Double = .nan) -> Int {
         let id = total
         let base = (id % capacity) * Self.fields
         storage[base] = Double(run)
@@ -110,6 +119,8 @@ public final class BlockRecorder {
         storage[tail + 1] = .nan
         storage[tail + 2] = algorithmicMs
         storage[tail + 3] = Double(solaOffset)
+        storage[tail + 4] = queueLevelMs
+        storage[tail + 5] = callbackAnchorMs
         total += 1
         return id
     }
@@ -163,7 +174,8 @@ public final class BlockRecorder {
                                 flags: BlockFlags(rawValue: Int(storage[base + 3])),
                                 stages: Array(storage[(base + 4)..<(base + 4 + stageCount)]),
                                 pipelineMs: storage[tail], endToEndMs: storage[tail + 1],
-                                algorithmicMs: storage[tail + 2], solaOffset: Int(storage[tail + 3])))
+                                algorithmicMs: storage[tail + 2], solaOffset: Int(storage[tail + 3]),
+                                queueLevelMs: storage[tail + 4], callbackAnchorMs: storage[tail + 5]))
         }
         return out
     }

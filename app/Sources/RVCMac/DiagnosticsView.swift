@@ -275,6 +275,12 @@ struct ReportSummaryView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                    if let q = report.latency?.queueLevel, q.count > 0 {
+                        GridRow {
+                            Text(tr("Очередь выхода")).bold()
+                            Text(ms(q.p50)); Text(ms(q.p95)); Text(ms(q.p99)); Text(ms(q.max))
+                        }
+                    }
                 }
                 .font(.callout.monospacedDigit())
                 ForEach(report.runs, id: \.index) { r in

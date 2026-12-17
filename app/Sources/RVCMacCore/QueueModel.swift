@@ -49,15 +49,24 @@ public enum QueueModel {
     /// A recorded session, replayed through the model instead of a synthetic block grid.
     /// `finishedMs` is when block i became readable for the output (the live row's t_sec: it is
     /// appended right after the block is written), `processingMs` its block_total. The block's
-    /// last input sample is taken as finished - processing; the live capture timestamp also
-    /// contains the worker's poll delay and write overhead (about 0..1.5 ms), so the replay
-    /// reads the pipeline slightly low.
+    /// last input sample is taken as finished - processing; the live capture timestamp is earlier
+    /// than that by the input wait and the worker's poll delay, so the replay reads the pipeline
+    /// low by up to one input buffer.
     public struct Replay: Sendable {
         public var processingMs: [Double]
         public var finishedMs: [Double]
-        public init(processingMs: [Double], finishedMs: [Double]) {
+        /// Host time (ms, same base as `finishedMs`) of the last output callback that completed
+        /// before each block's write, as the live telemetry recorded it. A recording knows where the
+        /// device's callbacks fell against the writes, which the block times alone do not, so the
+        /// replay runs on that grid and its level is comparable block by block. nil: the model
+        /// builds an ideal grid from `callbackPhaseMs` and the level is only as good as that phase.
+        public var callbackAnchorsMs: [Double]?
+        public init(processingMs: [Double], finishedMs: [Double], callbackAnchorsMs: [Double]? = nil) {
             precondition(processingMs.count == finishedMs.count, "Replay needs one finish time per block")
+            precondition(callbackAnchorsMs.map { $0.count == processingMs.count } ?? true,
+                         "Replay needs one callback anchor per block")
             self.processingMs = processingMs; self.finishedMs = finishedMs
+            self.callbackAnchorsMs = callbackAnchorsMs
         }
     }
 
@@ -65,6 +74,10 @@ public enum QueueModel {
         public var inputWaitMs: Double    // block available -> worker starts it
         public var outputQueueMs: Double  // block written -> its first sample plays (NaN if trimmed or never played)
         public var pipelineMs: Double     // capture of the last sample -> playback of the first output sample (NaN likewise)
+        /// Level of the output queue just before the block was written, in ms. The read position
+        /// only moves inside a callback, so this is the level at the top of the callback that
+        /// applies the write — the quantity the live telemetry samples as `queue_level_ms`.
+        public var queueLevelMs: Double
     }
 
     public struct QueueSample: Sendable {
@@ -100,7 +113,8 @@ public enum QueueModel {
             previousEnd = start + processingMs[b]
             finished[b] = previousEnd
         }
-        return simulate(processingMs: processingMs, capture: capture, finished: finished, inputWait: inputWait, config: c)
+        return simulate(processingMs: processingMs, capture: capture, finished: finished, inputWait: inputWait,
+                        anchors: nil, config: c)
     }
 
     /// Replays recorded block times through the same output rules (prefill, trim, underrun).
@@ -110,13 +124,44 @@ public enum QueueModel {
         var capture = [Double](repeating: 0, count: n)
         for b in 0..<n { capture[b] = r.finishedMs[b] - r.processingMs[b] }
         return simulate(processingMs: r.processingMs, capture: capture, finished: r.finishedMs,
-                        inputWait: [Double](repeating: .nan, count: n), config: c)
+                        inputWait: [Double](repeating: .nan, count: n), anchors: r.callbackAnchorsMs, config: c)
+    }
+
+    /// One output callback of a replay: when it runs and how many blocks have been written by then.
+    private struct Callback {
+        var tMs: Double
+        var written: Int
+    }
+
+    /// The callback grid a recording pins down. Block b is written between its anchor and the next
+    /// callback, so the callback that applies it runs one buffer after the anchor, and the
+    /// callbacks in between keep the same spacing. Two blocks written between the same pair of
+    /// callbacks share one. A write that lands while the next callback is still running is applied
+    /// one callback later in reality; the telemetry paired the level with the anchor, so the replay
+    /// applies it one callback earlier. The buffer period is the nominal one: a drift between the
+    /// input and output clocks shows up as a fractional step, which the rounding absorbs into the count.
+    private static func recordedGrid(_ anchors: [Double], bufMs: Double) -> [Callback] {
+        var out: [Callback] = []
+        var prev = anchors[0] + bufMs
+        out.append(Callback(tMs: prev, written: 1))
+        for b in 1..<anchors.count {
+            let apply = anchors[b] + bufMs
+            if apply - prev < 0.5 * bufMs {
+                out[out.count - 1].written = b + 1   // written before the same callback as the previous block
+                continue
+            }
+            let steps = max(1, Int(((apply - prev) / bufMs).rounded()))
+            for j in 1..<steps { out.append(Callback(tMs: prev + Double(j) * bufMs, written: b)) }
+            out.append(Callback(tMs: apply, written: b + 1))
+            prev = apply
+        }
+        return out
     }
 
     private static func simulate(processingMs: [Double], capture: [Double], finished: [Double],
-                                 inputWait: [Double], config c: Config) -> Result {
+                                 inputWait: [Double], anchors: [Double]?, config c: Config) -> Result {
         let n = processingMs.count
-        var blocks = [Block](repeating: Block(inputWaitMs: 0, outputQueueMs: .nan, pipelineMs: .nan), count: n)
+        var blocks = [Block](repeating: Block(inputWaitMs: 0, outputQueueMs: .nan, pipelineMs: .nan, queueLevelMs: .nan), count: n)
         for b in 0..<n { blocks[b].inputWaitMs = inputWait[b] }
 
         var result = Result(blocks: [])
@@ -126,21 +171,49 @@ public enum QueueModel {
         guard c.prefill <= n * c.blockOut, c.outputRate.isFinite, c.outputRate > 0, c.callbackPhaseMs.isFinite,
               processingMs.allSatisfy({ $0.isFinite }),
               capture.allSatisfy({ $0.isFinite }), finished.allSatisfy({ $0.isFinite }),
-              zip(finished, finished.dropFirst()).allSatisfy({ $0.0 <= $0.1 }) else { result.blocks = blocks; return result }
+              zip(finished, finished.dropFirst()).allSatisfy({ $0.0 <= $0.1 }),
+              anchors?.allSatisfy({ $0.isFinite }) ?? true,
+              anchors.map({ zip($0, $0.dropFirst()).allSatisfy { $0.0 <= $0.1 } }) ?? true
+        else { result.blocks = blocks; return result }
 
         // Output callbacks, one per device buffer.
         let frames = c.outputBufferFrames
         let bufMs = Double(frames) / c.outputRate * 1000
+        let recorded = anchors.map { recordedGrid($0, bufMs: bufMs) }
         var read = 0
         var written = 0     // blocks fully written so far
         var resolved = 0    // blocks already played or given up on
         var started = false
         let totalFrames = n * c.blockOut
         var k = 0
+        var drained = 0     // callbacks after the recorded grid ran out
         while read < totalFrames {
-            let now = c.callbackPhaseMs + Double(k) * bufMs
-            k += 1
-            while written < n && finished[written] <= now { written += 1 }
+            let now: Double
+            let applied: Int   // blocks written by the time this callback runs
+            if let recorded {
+                if k < recorded.count {
+                    now = recorded[k].tMs
+                    applied = recorded[k].written
+                    k += 1
+                } else {
+                    // the tail of the stream plays out on the grid of the last recorded callback
+                    drained += 1
+                    now = recorded[recorded.count - 1].tMs + Double(drained) * bufMs
+                    applied = n
+                }
+            } else {
+                now = c.callbackPhaseMs + Double(k) * bufMs
+                k += 1
+                var w = written
+                while w < n && finished[w] <= now { w += 1 }
+                applied = w
+            }
+            // the level the ring reports just before a block lands: the read position only moves
+            // inside a callback, so it is the level at the top of the callback applying the write
+            while written < applied {
+                blocks[written].queueLevelMs = Double(written * c.blockOut - read) / c.outputRate * 1000
+                written += 1
+            }
             let writePos = written * c.blockOut
             result.queueTrace.append(QueueSample(tMs: now, queueMs: Double(writePos - read) / c.outputRate * 1000))
             // at end of stream play out the tail even if it can never reach prefill again
@@ -197,13 +270,21 @@ public enum QueueModel {
     /// each within `tolerance` (relative). A miss on any one means "not calibrated": the replay
     /// disagrees with the live engine on something that decides the queue, so a controller
     /// evaluated on it would be evaluated on the wrong system.
+    ///
+    /// The level is the ring level sampled just before each block's write, the same quantity on
+    /// both sides. An earlier version compared p50 of (pipeline − block_total) against the model's
+    /// `outputQueueMs`: those are different quantities (the live one references the capture
+    /// timestamp and the device's presentation clock, the model's one the write time), so the gate
+    /// could never pass on a live session.
     public struct Calibration: Sendable {
-        public var queueP50Ms: Double     // live: p50 of (pipeline − block_total) over resolved blocks
+        /// Live p50 of `queue_level_ms` over the session's blocks. nil when the recording predates
+        /// that telemetry: the level cannot be checked and the gate cannot pass.
+        public var queueP50Ms: Double?
         public var trims: Int
         public var underruns: Int
         public var tolerance: Double
 
-        public init(queueP50Ms: Double, trims: Int, underruns: Int, tolerance: Double = 0.20) {
+        public init(queueP50Ms: Double?, trims: Int, underruns: Int, tolerance: Double = 0.20) {
             self.queueP50Ms = queueP50Ms; self.trims = trims; self.underruns = underruns; self.tolerance = tolerance
         }
 
@@ -227,11 +308,16 @@ public enum QueueModel {
                 let d = live > 0 ? abs(model - live) / live : (model == live ? 0 : .infinity)
                 return Metric(name: name, live: live, model: model, deviation: d, withinTolerance: d <= tolerance)
             }
-            // no resolved block (everything trimmed, empty run): there is no level to compare
-            let level = Distribution.of(r.blocks.map(\.outputQueueMs))
-            let queue = level.count == 0
-                ? Metric(name: "queueP50Ms", live: queueP50Ms, model: .nan, deviation: .infinity, withinTolerance: false)
-                : metric("queueP50Ms", queueP50Ms, level.p50)
+            let level = Distribution.of(r.blocks.map(\.queueLevelMs))
+            // no level on either side (an empty run, a degenerate config, a recording without the
+            // telemetry): there is nothing to calibrate against, and nothing that could pass
+            let queue: Metric
+            if let live = queueP50Ms, level.count > 0 {
+                queue = metric("queueP50Ms", live, level.p50)
+            } else {
+                queue = Metric(name: "queueP50Ms", live: queueP50Ms ?? .nan, model: level.count > 0 ? level.p50 : .nan,
+                               deviation: .infinity, withinTolerance: false)
+            }
             let m = [queue,
                      metric("trims", Double(trims), Double(r.trimEvents)),
                      metric("underruns", Double(underruns), Double(r.underrunEvents))]

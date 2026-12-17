@@ -388,6 +388,13 @@ package final class VoiceEngine {
             let blockEnd16 = input.consumeBlock()
 
             let w0 = io.outputRing.writePosition
+            // What the queue model predicts for this block: the ring level just before the write and
+            // the output callback it lands on. The read position only moves inside a callback, so
+            // the heartbeat's pair is the level the next callback starts from and the callback it
+            // runs after — the same pair the model reads off the recorded grid.
+            let anchor = io.callbackClock.read()
+            let queueLevelMs = anchor.map { Double(Int(w0) - Int($0.position)) / outRate * 1000 } ?? .nan
+            let callbackAnchorMs = anchor.map { HostTime.ms(from: startHost, to: $0.hostTime) } ?? .nan
             let count = pipeline.outCount
             let written = pipeline.out.withUnsafeBufferPointer { io.outputRing.write($0.baseAddress!, count: count) }
             if written < count { outputOverflow.add(count - written) }
@@ -405,7 +412,8 @@ package final class VoiceEngine {
             let tSec = HostTime.ms(from: startHost, to: HostTime.now()) / 1000
             let stages = times
             let id = recorderLock.withLockIfAvailable {
-                recorder.append(run: 0, t: tSec, flags: result.flags, stages: stages, algorithmicMs: algorithmic, solaOffset: pipeline.lastOffset)
+                recorder.append(run: 0, t: tSec, flags: result.flags, stages: stages, algorithmicMs: algorithmic,
+                                solaOffset: pipeline.lastOffset, queueLevelMs: queueLevelMs, callbackAnchorMs: callbackAnchorMs)
             }
             if let id {
                 if captureNs.isFinite && written == count {

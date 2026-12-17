@@ -101,6 +101,12 @@ package final class AudioIO {
     package let outputRing = SampleRing(capacity: 192_000 * 2)
     package let inputClock = HostClock()
     package let outputClock = HostClock()
+    /// Published at the end of every output callback, including the silent waits for a (re)prefill,
+    /// where the latency anchor above is deliberately not republished (it would claim the paused read
+    /// position plays at a time it does not). One read gives the worker a consistent pair — the read
+    /// position after the last completed callback and that callback's host time — which places the
+    /// worker's next write on the device's callback grid.
+    package let callbackClock = HostClock()
 
     /// Output stays silent until this many samples are queued (prevents stutter at start).
     package let outputPrefill = AtomicInt(0)
@@ -150,6 +156,7 @@ package final class AudioIO {
         outputRing.reset()
         inputClock.reset()
         outputClock.reset()
+        callbackClock.reset()
         outputStarted.value = 0
         // silent until the engine sets real values for this session (it needs the device rate first)
         outputPrefill.value = Int.max
@@ -179,6 +186,7 @@ package final class AudioIO {
         guard st == noErr else { throw AudioIOError.coreAudio("Create input IOProc", st) }
 
         let outRing = outputRing, outClock = outputClock, sOut = scratchOut
+        let heartbeat = callbackClock
         let started = outputStarted, prefill = outputPrefill, maxFill = outputMaxFill, mute = muted
         let uEvents = underrunEvents, uFrames = underrunFrames, tFrames = trimFrames, tEvents = trimEvents
         let cbState = OutputCallbackState()
@@ -197,6 +205,8 @@ package final class AudioIO {
             let ch0 = max(Int(first.mNumberChannels), 1)
             var frames = Int(first.mDataByteSize) / (4 * ch0)
             if frames > maxFrames { frames = maxFrames; truncated.add(1) }
+            let ts = inOutputTime.pointee
+            let host = ts.mFlags.contains(.hostTimeValid) ? ts.mHostTime : rvc_host_now()
             var got = 0
             var justPrefilled = false
             if started.value == 0 && outRing.available >= prefill.value {
@@ -222,8 +232,6 @@ package final class AudioIO {
                     // the ramp-up from silence is already continuous; no splice on top of it
                     cbState.spliceLeft = justPrefilled ? 0 : rampLen
                 }
-                let ts = inOutputTime.pointee
-                let host = ts.mFlags.contains(.hostTimeValid) ? ts.mHostTime : rvc_host_now()
                 outClock.publish(position: outRing.readPosition, hostTime: host)
                 got = outRing.read(into: sOut, count: frames)
                 if got < frames {
@@ -231,6 +239,8 @@ package final class AudioIO {
                     uFrames.add(frames - got)
                 }
             }
+            // this callback's ring work is done: the read position is final until the next one
+            heartbeat.publish(position: outRing.readPosition, hostTime: host)
             // A3: crossfade the splice (may span callbacks); applied before the underrun ramp
             // so a partial buffer continues the blend instead of jumping
             if cbState.spliceLeft > 0 && got > 0 {

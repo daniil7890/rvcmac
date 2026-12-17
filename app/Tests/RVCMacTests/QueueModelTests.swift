@@ -196,6 +196,97 @@ final class QueueModelTests: XCTestCase {
         }
     }
 
+    // MARK: - Ring level (the gate's metric): the level just before a block is written.
+
+    func testLevelBeforeTheWriteIsTheRingLevelAtTheApplyingCallback() {
+        // 1 frame = 1 ms; a 4-frame device buffer and 10-frame blocks written every 10 ms.
+        let c = QueueModel.Config(blockMs: 10, inputRate: 1000, inputBufferFrames: 1, outputRate: 1000, outputBufferFrames: 4,
+                                  blockOut: 10, prefill: 5, maxFill: 100)
+        let r = QueueModel.run(processingMs: [Double](repeating: 0, count: 6), config: c)
+        // callbacks at 0, 4, 8, ...; block b lands at 10(b+1) ms and is applied by the next callback:
+        // nothing read yet for block 0, then 8 of 10 frames consumed before block 1, and so on
+        XCTAssertEqual(r.blocks.map(\.queueLevelMs), [0, 2, 0, 2, 0, 2])
+        XCTAssertEqual(r.underrunEvents, 0)
+        XCTAssertEqual(r.trimEvents, 0)
+    }
+
+    func testLevelIsRecordedWhilePlaybackWaitsForPrefill() {
+        // prefill of 1.5 blocks: the first block is written while playback is still waiting
+        var c = config
+        c.prefill = 7200   // 1.5 blocks at blockOut 4800
+        let r = QueueModel.run(processingMs: [20, 20, 20], config: c)
+        XCTAssertEqual(r.blocks[0].queueLevelMs, 0)                     // nothing written before it
+        XCTAssertEqual(r.blocks[1].queueLevelMs, 100, accuracy: 1e-9)   // one block queued, nothing read yet
+        XCTAssertEqual(r.underrunEvents, 0)
+    }
+
+    /// The anchor a recording carries for a write at `t` on an ideal grid: the last callback before it.
+    private func anchor(_ t: Double, phase: Double, bufMs: Double) -> Double {
+        phase + (ceil((t - phase) / bufMs) - 1) * bufMs
+    }
+
+    private func assertSame(_ a: [Double], _ b: [Double], _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(a.count, b.count, label, file: file, line: line)
+        for (x, y) in zip(a, b) {
+            if x.isNaN || y.isNaN { XCTAssertEqual(x.isNaN, y.isNaN, label, file: file, line: line) }
+            else { XCTAssertEqual(x, y, accuracy: 1e-6, label, file: file, line: line) }
+        }
+    }
+
+    /// Block times with a stall and a catch-up burst: writes 2 ms apart fall between the same callbacks.
+    private func recordedSession() -> (processingMs: [Double], finishedMs: [Double]) {
+        let n = 400
+        var times = [Double](repeating: 36, count: n)
+        times[100] += 500
+        var finished: [Double] = []
+        for b in 0..<n {
+            if b < 100 { finished.append(100 * Double(b + 1) + 25) }
+            else if b < 106 { finished.append(100 * 101 + 525 + Double(b - 100) * 2) }
+            else { finished.append(100 * Double(b + 1) + 525) }
+        }
+        return (times, finished)
+    }
+
+    func testAnchoredReplayMatchesTheIdealGridOfTheSamePhase() {
+        let (times, finished) = recordedSession()
+        for phase in [0.0, 3.7] {
+            var c = config
+            c.callbackPhaseMs = phase
+            let bufMs = Double(c.outputBufferFrames) / c.outputRate * 1000
+            let anchors = finished.map { anchor($0, phase: phase, bufMs: bufMs) }
+            let ideal = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished), config: c)
+            let recorded = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished, callbackAnchorsMs: anchors), config: c)
+            XCTAssertEqual(recorded.underrunEvents, ideal.underrunEvents)
+            XCTAssertEqual(recorded.underrunFrames, ideal.underrunFrames)
+            XCTAssertEqual(recorded.trimEvents, ideal.trimEvents)
+            XCTAssertEqual(recorded.trimFrames, ideal.trimFrames)
+            assertSame(recorded.blocks.map(\.queueLevelMs), ideal.blocks.map(\.queueLevelMs), "level at phase \(phase)")
+            assertSame(recorded.blocks.map(\.pipelineMs), ideal.blocks.map(\.pipelineMs), "pipeline at phase \(phase)")
+        }
+    }
+
+    func testAnchorsMoveTheReplayWithTheRecordedGrid() {
+        // The same block times, only the callback grid moved: the level follows the anchors.
+        let (times, finished) = recordedSession()
+        let bufMs = Double(config.outputBufferFrames) / config.outputRate * 1000
+        let a = finished.map { anchor($0, phase: 0, bufMs: bufMs) }
+        let b = finished.map { anchor($0, phase: 3.7, bufMs: bufMs) }
+        let ra = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished, callbackAnchorsMs: a), config: config)
+        let rb = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished, callbackAnchorsMs: b), config: config)
+        XCTAssertNotEqual(ra.blocks.map(\.queueLevelMs), rb.blocks.map(\.queueLevelMs))
+    }
+
+    func testReplayWithUnusableAnchorsYieldsNoLevel() {
+        let times = [Double](repeating: 20, count: 50)
+        let finished = (0..<50).map { Double($0 + 1) * 100 + 25 }
+        // never published, or going backwards: neither can be a callback grid
+        for anchors in [[Double](repeating: Double.nan, count: 50), finished.map { -$0 }] {
+            let r = QueueModel.replay(QueueModel.Replay(processingMs: times, finishedMs: finished, callbackAnchorsMs: anchors), config: config)
+            XCTAssertTrue(r.blocks.allSatisfy { $0.queueLevelMs.isNaN })
+            XCTAssertFalse(QueueModel.Calibration(queueP50Ms: 10, trims: 0, underruns: 0).evaluate(r).calibrated)
+        }
+    }
+
     // MARK: - Replay of a recorded session (live A, 116.8 s) and the calibration gate.
     // The synthetic grid ran with +-1 ms jitter; the live trace has p99-p50 = 15.7 ms.
 
@@ -217,62 +308,78 @@ final class QueueModelTests: XCTestCase {
                           blockOut: 2205, prefill: 1102, maxFill: 3307, callbackPhaseMs: phase)
     }
 
+    /// report live-20261117-115229: 22 trims, 19 underruns. The session predates the ring-level
+    /// telemetry, so its level is unknown and the gate cannot pass on it whatever the phase.
     private func liveACalibration() -> QueueModel.Calibration {
-        // report live-20261117-115229: queue = p50(pipeline - block_total) = 60.3 ms, 22 trims, 19 underruns
-        QueueModel.Calibration(queueP50Ms: 60.3, trims: 22, underruns: 19)
+        QueueModel.Calibration(queueP50Ms: nil, trims: 22, underruns: 19)
     }
 
-    func testReplayOfLiveAIsNotCalibratedOnQueueLevel() {
+    func testReplayOfLiveAReproducesTheRingCountersButHasNoLevelToCalibrate() {
         let r = QueueModel.replay(liveAReplay(), config: liveAConfig())
         let v = liveACalibration().evaluate(r)
         for m in v.metrics { print(String(format: "CALIBRATION %@: live %.1f model %.1f deviation %.1f%%%@",
                                            m.name, m.live, m.model, m.deviation * 100, m.withinTolerance ? "" : "  <- FAIL")) }
         print("REPLAY live A: trimFrames \(r.trimFrames) (live 6214), underrunFrames \(r.underrunFrames) (live 3924)")
-        // the counts land within the gate, the level does not: the live queue sits well above what
-        // the model's rules produce from the same block times (the output buffer of that session
-        // was not logged; see testReplayDependsOnOutputBufferSize). Until that is understood the
-        // replay is not a valid stand-in for the engine, and no controller is evaluated on it.
+        // the ring counters land within the gate; the level half cannot be evaluated at all
         XCTAssertEqual(r.trimEvents, 24)
         XCTAssertEqual(r.trimFrames, 6880)
         XCTAssertEqual(r.underrunEvents, 25)
         XCTAssertEqual(r.underrunFrames, 4078)
         XCTAssertEqual(v.failed, ["queueP50Ms", "underruns"])
         XCTAssertFalse(v.calibrated)
-        XCTAssertGreaterThan(v.metrics[0].deviation, 0.20)
+        XCTAssertTrue(v.metrics[0].live.isNaN)
+        XCTAssertFalse(v.metrics[0].withinTolerance)
         XCTAssertTrue(v.metrics[1].withinTolerance)
     }
 
+    func testTheFigureTheGateUsedToCompareIsNotTheRingLevel() {
+        // p50 of (pipeline - block_total) of session A is 60.3 ms. It references the capture
+        // timestamp and the device's presentation clock, not the ring, so no phase of the replay
+        // reproduces it as a ring level: that mismatch is why the gate never passed on a live session.
+        let cal = QueueModel.Calibration(queueP50Ms: 60.3, trims: 22, underruns: 19)
+        var levels: [Double] = []
+        for i in 0..<12 {
+            let r = QueueModel.replay(liveAReplay(), config: liveAConfig(phase: Double(i) * 11.61 / 12))
+            levels.append(Distribution.of(r.blocks.map(\.queueLevelMs)).p50)
+            XCTAssertFalse(cal.evaluate(r).calibrated, "phase \(i)")
+            XCTAssertTrue(cal.evaluate(r).failed.contains("queueP50Ms"), "phase \(i)")
+        }
+        print("REPLAY live A ring level over 12 phases: \(levels.min()!)...\(levels.max()!) ms against the old figure 60.3")
+        XCTAssertLessThan(levels.max()!, 60.3 * 0.8)
+    }
+
     func testReplayDependsOnOutputBufferSize() {
-        // The same block times, only the output buffer changed. The held level moves with it by
-        // tens of ms, so a replay of a session whose buffer was not logged cannot be trusted.
+        // The same block times, only the output buffer changed. The ring level moves with it
+        // (18 → 42 ms here, against a 20% gate), so a replay of a session whose buffer was not
+        // logged cannot be calibrated.
         var levels: [Double] = []
         for frames in [64, 256, 512, 1024, 2048] {
             var c = liveAConfig()
             c.outputBufferFrames = frames
             let r = QueueModel.replay(liveAReplay(), config: c)
-            let level = Distribution.of(r.blocks.map(\.outputQueueMs)).p50
+            let level = Distribution.of(r.blocks.map(\.queueLevelMs)).p50
             levels.append(level)
-            print(String(format: "REPLAY out buffer %4d: underruns %d/%d, trims %d/%d, queue p50 %.1f ms",
+            print(String(format: "REPLAY out buffer %4d: underruns %d/%d, trims %d/%d, ring level p50 %.1f ms",
                          frames, r.underrunEvents, r.underrunFrames, r.trimEvents, r.trimFrames, level))
         }
         XCTAssertEqual(levels, levels.sorted())
-        XCTAssertGreaterThan(levels.last! - levels.first!, 40)
+        XCTAssertGreaterThan(levels.last! - levels.first!, 20)
+        XCTAssertGreaterThan(levels.last! - levels.first!, 0.2 * levels[2] * 3)
     }
 
-    func testReplayIsSensitiveToCallbackPhase() {
-        // The callback grid's phase against the block writes is unknown in a recording. The verdict
-        // must not hinge on it: sweep one buffer and require every phase to miss the same way.
-        let cal = liveACalibration()
+    func testReplayIsSensitiveToCallbackPhaseWithoutAnchors() {
+        // Without recorded anchors the grid's phase against the writes is unknown, and the level
+        // moves with it: that is why a recording has to carry the anchors.
         var levels: [Double] = [], trims: [Int] = [], underruns: [Int] = []
         for i in 0..<12 {
             let r = QueueModel.replay(liveAReplay(), config: liveAConfig(phase: Double(i) * 11.61 / 12))
             XCTAssertEqual(r.blocks.count, 2328)
-            levels.append(Distribution.of(r.blocks.map(\.outputQueueMs)).p50)
+            levels.append(Distribution.of(r.blocks.map(\.queueLevelMs)).p50)
             trims.append(r.trimEvents); underruns.append(r.underrunEvents)
-            XCTAssertFalse(cal.evaluate(r).calibrated, "phase \(i)")
         }
-        print("REPLAY phase sweep: queue p50 \(levels.min()!)...\(levels.max()!) ms, trims \(trims.min()!)...\(trims.max()!), underruns \(underruns.min()!)...\(underruns.max()!)")
-        XCTAssertLessThan(levels.max()!, 60.3 * 0.8)   // never near the live level
+        print("REPLAY phase sweep: ring level p50 \(levels.min()!)...\(levels.max()!) ms, trims \(trims.min()!)...\(trims.max()!), underruns \(underruns.min()!)...\(underruns.max()!)")
+        XCTAssertGreaterThan(levels.max()! - levels.min()!, 5)
+        XCTAssertGreaterThan(underruns.max()! - underruns.min()!, 0)
     }
 
     func testCalibrationGateRule() {
@@ -282,10 +389,14 @@ final class QueueModelTests: XCTestCase {
         let underruns = r.underrunEvents, trims = r.trimEvents
         XCTAssertEqual(underruns, 12)                                     // one per stall
         XCTAssertGreaterThan(trims, 0)
-        let queue = Distribution.of(r.blocks.map(\.outputQueueMs)).p50
+        let queue = Distribution.of(r.blocks.map(\.queueLevelMs)).p50
         let exact = QueueModel.Calibration(queueP50Ms: queue, trims: trims, underruns: underruns).evaluate(r)
         XCTAssertTrue(exact.calibrated)
         XCTAssertTrue(exact.metrics.allSatisfy { $0.deviation == 0 })
+        // the gate reads the ring level, not the pipeline-derived figure
+        var other = r
+        for i in other.blocks.indices { other.blocks[i].outputQueueMs = 9999 }
+        XCTAssertTrue(QueueModel.Calibration(queueP50Ms: queue, trims: trims, underruns: underruns).evaluate(other).calibrated)
         // inclusive at the tolerance, failing just past it. The deviation is relative to the live
         // value: 12 modelled against 10 live is exactly 20%, against 9 it is 33%.
         let at = QueueModel.Calibration(queueP50Ms: queue, trims: trims, underruns: 10).evaluate(r)
@@ -296,12 +407,16 @@ final class QueueModelTests: XCTestCase {
         // a live count of zero only matches a model count of zero (no relative deviation is defined)
         let clean = QueueModel.run(processingMs: [20, 20, 20], config: config)
         XCTAssertEqual(clean.trimEvents, 0)
-        let zeroQueue = Distribution.of(clean.blocks.map(\.outputQueueMs)).p50
+        let zeroQueue = Distribution.of(clean.blocks.map(\.queueLevelMs)).p50
         XCTAssertTrue(QueueModel.Calibration(queueP50Ms: zeroQueue, trims: 0, underruns: 0).evaluate(clean).calibrated)
         XCTAssertFalse(QueueModel.Calibration(queueP50Ms: queue, trims: 0, underruns: underruns).evaluate(r).calibrated)
-        // no resolved block: nothing to calibrate against, even with zeros on both sides
+        // no block at all: nothing to calibrate against, even with zeros on both sides
         let empty = QueueModel.run(processingMs: [], config: config)
         XCTAssertEqual(empty.trimEvents, 0)
         XCTAssertFalse(QueueModel.Calibration(queueP50Ms: 0, trims: 0, underruns: 0).evaluate(empty).calibrated)
+        // a recording without the level telemetry can never pass
+        let blind = QueueModel.Calibration(queueP50Ms: nil, trims: trims, underruns: underruns).evaluate(r)
+        XCTAssertFalse(blind.calibrated)
+        XCTAssertEqual(blind.failed, ["queueP50Ms"])
     }
 }

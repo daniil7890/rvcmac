@@ -209,6 +209,8 @@ public enum Loc {
             "Devices (Core Audio: input / output)",
         "Очередь вывода сейчас":
             "Output queue now",
+        "Очередь выхода":
+            "Output queue",
         "Полная = конвейер + алгоритмическая + устройства. Буферы IO: вход %@, выход %@ кадров.":
             "Total = pipeline + algorithmic + devices. IO buffers: input %@, output %@ frames.",
         "Задержка и обработка во времени, мс":

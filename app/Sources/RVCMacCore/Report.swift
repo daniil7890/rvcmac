@@ -105,15 +105,20 @@ public struct Report: Codable, Sendable {
         public var deviceInputMs: Double    // Core Audio latency + safety offset (+ stream latency)
         public var deviceOutputMs: Double
         public var endToEnd: Distribution   // pipeline + algorithmic + devices
+        /// Output ring level just before each block was written. nil in file reports (no output
+        /// ring) and in sessions recorded before it was measured.
+        public var queueLevel: Distribution? = nil
         /// Fraction of non-warmup blocks with a resolved latency (0..1). nil in old reports.
         public var latencyCoverage: Double? = nil
         /// Percentiles made unreliable by the unresolved fraction: q is unreliable when
         /// q >= coverage (the missing blocks are the longest, discarded on trims). nil in old reports.
         public var unreliablePercentiles: [String]? = nil
         public init(pipeline: Distribution, algorithmic: Distribution, deviceInputMs: Double, deviceOutputMs: Double,
-                    endToEnd: Distribution, latencyCoverage: Double? = nil, unreliablePercentiles: [String]? = nil) {
+                    endToEnd: Distribution, queueLevel: Distribution? = nil,
+                    latencyCoverage: Double? = nil, unreliablePercentiles: [String]? = nil) {
             self.pipeline = pipeline; self.algorithmic = algorithmic
             self.deviceInputMs = deviceInputMs; self.deviceOutputMs = deviceOutputMs; self.endToEnd = endToEnd
+            self.queueLevel = queueLevel
             self.latencyCoverage = latencyCoverage; self.unreliablePercentiles = unreliablePercentiles
         }
     }
@@ -225,10 +230,12 @@ public enum ReportMath {
         if 0.50 >= coverage { unreliable.append("p50") }
         if 0.95 >= coverage { unreliable.append("p95") }
         if 0.99 >= coverage { unreliable.append("p99") }
+        let level = Distribution.of(used.map(\.queueLevelMs))
         return Report.LatencySummary(pipeline: Distribution.of(used.map(\.pipelineMs)),
                                      algorithmic: Distribution.of(used.map(\.algorithmicMs)),
                                      deviceInputMs: deviceInputMs, deviceOutputMs: deviceOutputMs,
                                      endToEnd: Distribution.of(used.map(\.endToEndMs)),
+                                     queueLevel: level.count > 0 ? level : nil,
                                      latencyCoverage: coverage,
                                      unreliablePercentiles: unreliable.isEmpty ? nil : unreliable)
     }
@@ -236,13 +243,14 @@ public enum ReportMath {
     public static func csv(_ rows: [BlockRow]) -> String {
         var s = "run,block,t_sec,gated,bypass,model_switch,warmup,"
         s += Stage.allCases.map { $0.key + "_ms" }.joined(separator: ",")
-        s += ",pipeline_ms,algorithmic_ms,end_to_end_ms,sola_offset\n"
+        s += ",pipeline_ms,algorithmic_ms,end_to_end_ms,sola_offset,queue_level_ms,callback_anchor_ms\n"
         func f(_ v: Double) -> String { v.isFinite ? String(format: "%.3f", v) : "" }
         for r in rows {
             let flags = [BlockFlags.gated, .bypass, .modelSwitch, .warmup].map { r.flags.contains($0) ? "1" : "0" }
             s += "\(r.run),\(r.index),\(f(r.t)),\(flags.joined(separator: ",")),"
             s += r.stages.map(f).joined(separator: ",")
-            s += ",\(f(r.pipelineMs)),\(f(r.algorithmicMs)),\(f(r.endToEndMs)),\(r.solaOffset)\n"
+            s += ",\(f(r.pipelineMs)),\(f(r.algorithmicMs)),\(f(r.endToEndMs)),\(r.solaOffset)"
+            s += ",\(f(r.queueLevelMs)),\(f(r.callbackAnchorMs))\n"
         }
         return s
     }

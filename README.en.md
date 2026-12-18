@@ -33,7 +33,7 @@ A native RVC voice changer for Apple Silicon Macs. Your voice is converted in re
 
 ### Latency in practice
 
-Live sessions on 2026-12-17 with 0.3.0 ([docs/BENCHMARKS.md](docs/BENCHMARKS.md), Russian): MacBook Air M2, macOS 27.2.1, CPU compute, voice gaechkatm, block / context / crossfade 50 / 550 / 30 ms.
+Live sessions on 2026-12-17 with 0.3.0 ([docs/BENCHMARKS.md](docs/BENCHMARKS.md), Russian): MacBook Air M2, macOS 27.2.1, CPU compute, block / context / crossfade 50 / 550 / 30 ms.
 
 | Session | Input | Total latency (p50) | Block processing (p50 / p99) | Underruns |
 |---|---|---|---|---|

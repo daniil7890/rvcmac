@@ -121,6 +121,8 @@ package final class VoicePipeline {
     package private(set) var out: [Float]
     package private(set) var outCount = 0
     package private(set) var lastOffset = 0
+    /// Optional offline observation. Nil for live audio, benchmarks and warm-up.
+    package var f0Probe: F0Probe?
 
     package init(model: LoadedVoice, outRate: Double) throws {
         cfg = model.config
@@ -249,7 +251,9 @@ package final class VoicePipeline {
             throw NSError(domain: "RVCMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "fcpe output missing"])
         }
         Self.copy(latent, into: &s.latent)
+        f0Probe?.begin(frames: cfg.F)
         decodeF0(s)
+        f0Probe?.decodedHz = f0
         let shift = powf(2, Float(p.pitch) / 12)
         for i in 0..<f0.count { f0[i] *= shift }
         times[.pitch] = msSince(t)
@@ -286,6 +290,7 @@ package final class VoicePipeline {
                     sinePtr[idx] = (0.1 / 3) * rng.next()
                 }
             }
+            f0Probe?.phase.append(phase)
         }
         let noisePtr = s.noiseArray.dataPointer.assumingMemoryBound(to: Float.self)
         for i in 0..<s.noiseArray.count { noisePtr[i] = rng.next() }
@@ -331,6 +336,7 @@ package final class VoicePipeline {
             gateRamp = cf
         }
         sola()
+        f0Probe?.capture(shifted: f0, bins: pitchPtr, segment: seg, mixed: out, count: blockOut)
         outCount = blockOut
         applyGate(open: gateOpen)
         lastPreGainSample = out[blockOut - 1]
@@ -436,6 +442,7 @@ package final class VoicePipeline {
                 let base = (start + t) * dims
                 var maxV: Float = -1, maxI = 0
                 for k in 0..<dims where values[base + k] > maxV { maxV = values[base + k]; maxI = k }
+                f0Probe?.confidence[t] = maxV
                 if maxV <= thr { continue }
                 var num: Float = 0, den: Float = 0
                 for k in max(0, maxI - 4)...min(dims - 1, maxI + 4) {

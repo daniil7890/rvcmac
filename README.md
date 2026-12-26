@@ -160,9 +160,9 @@ cd app
 swift run -c release rvcmac-harness --synthetic 10 --voice NAME --block 50 --extra 550 --crossfade 30 --compute cpu
 ```
 
-Вместо `--synthetic` можно дать `--input FILE`. Тестовые WAV в `TestAudio/` в репозиторий не входят.
+Вместо `--synthetic` можно дать `--input FILE`. Тестовые WAV в `TestAudio/` в репозиторий не входят. [Диагностика F0 по стадиям](docs/F0_TRACE.md) включается флагом `--f0-trace on` и записывает звук только локально.
 
-Юнит-тесты (`cd app && swift test`, 137 тестов) требуют XCTest. Он есть только в полном Xcode, поэтому на каждый push тесты гоняются в GitHub Actions. Релизный архив собирается только после зелёных тестов на том же коммите.
+Юнит-тесты (`cd app && swift test`, 139 тестов) требуют XCTest. Он есть только в полном Xcode, поэтому на каждый push тесты гоняются в GitHub Actions. Релизный архив собирается только после зелёных тестов на том же коммите.
 
 ### Структура
 

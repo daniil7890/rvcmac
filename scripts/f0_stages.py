@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Compare offline F0 stages at fixed coordinates. No lag fit and no quality verdict."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import resample_poly
+
+
+def track(x, centers, ratio=1.0):
+    """Independent 64 ms normalized autocorrelation at 16 kHz, in batches.
+    Zero = unvoiced, NaN = incomplete support. Never join separate synthesis windows.
+    """
+    half = 512
+    lo = max(2, int(16000 / (1046.5 * ratio)))
+    hi = min(half - 2, int(np.ceil(16000 / (65.4 * ratio))))
+    hz = np.full(centers.shape, np.nan)
+    rows, cols = np.where((centers >= half) & (centers + half <= x.shape[1]))
+    for start in range(0, len(rows), 256):
+        r, c = rows[start:start+256], cols[start:start+256]
+        w = x[r[:, None], centers[r, c, None] + np.arange(-half, half)].astype(float)
+        w -= w.mean(axis=1, keepdims=True)
+        power = np.cumsum(w*w, axis=1)
+        full = power[:, -1:]
+        ac = np.fft.irfft(np.abs(np.fft.rfft(w, 2048)) ** 2)[:, 1:hi+2]
+        lags = np.arange(1, hi+2)
+        norm = np.sqrt(power[:, -lags-1] * np.maximum(full - power[:, lags-1], 0))
+        corr = ac / np.maximum(norm, 1e-14)
+        mid = corr[:, lo-1:hi]
+        peaks = (mid > corr[:, lo-2:hi-1]) & (mid >= corr[:, lo:hi+1])
+        peaks &= mid >= np.maximum(0.65, 0.9 * mid.max(axis=1, keepdims=True))
+        voiced = peaks.any(axis=1) & (full[:, 0] > w.shape[1] * 1e-6)
+        k = peaks.argmax(axis=1) + lo - 1
+        left, top, right = corr[np.arange(len(k))[:, None], k[:, None] + [-1, 0, 1]].T
+        delta = np.clip((right-left) / np.maximum(2*(2*top-right-left), 1e-12), -0.5, 0.5)
+        hz[r, c] = np.where(voiced, 16000 / (k + 1 + delta), 0)
+    return hz
+
+
+def stats(ref, measured, mask):
+    valid = mask & np.isfinite(ref) & np.isfinite(measured)
+    a, b = valid & (ref > 0), valid & (measured > 0)
+    pair = a & b
+    n = int(pair.sum())
+    result = dict(valid=int(valid.sum()), pairs=n, referenceVoiced=int(a.sum()),
+                  recall=n/int(a.sum()) if a.any() else None,
+                  precision=n/int(b.sum()) if b.any() else None)
+    if n:
+        cents = 1200 * np.log2(measured[pair] / ref[pair])
+        err = np.abs(cents)
+        result.update(bias=float(np.median(cents)), median=float(np.median(err)),
+                      p95=float(np.percentile(err, 95)), gt100=float(np.mean(err > 100)),
+                      gt600=float(np.mean(err > 600)))
+    return result
+
+
+def read_trace(folder):
+    m = json.loads((folder/'manifest.json').read_text())
+    if m['schema'] != 1 or m['hop16'] != 160 or not m['blocks']:
+        raise ValueError('unsupported or empty trace')
+    b, region, skip = m['blockF'], m['regionF'], m['skip']
+    rate, out = m['modelRate'], m['outputRate']
+    if (min(b, rate, out) <= 0 or rate % 100 or out % 100 or region < b or skip < 0
+            or not 0 <= m['fadeSamples'] <= b*out//100 or not -24 <= m['pitch'] <= 24):
+        raise ValueError('invalid geometry or pitch outside ±24')
+    for i, block in enumerate(m['blocks']):
+        if (block['start16'] != i*b*160 or block['offset'] < 0 or
+                block['offset'] + m['fadeSamples'] > (region-b)*out//100):
+            raise ValueError('discontinuous input or invalid SOLA offset')
+        for field in ['rawHz', 'shiftedHz', 'coarse', 'confidence', 'phase']:
+            values = block[field]
+            count = region + 1 if field == 'phase' else skip + region
+            if len(values) != count or not np.isfinite(values).all():
+                raise ValueError('invalid frame data: ' + field)
+    sizes = [b*160, region*rate//100, region*out//100, b*out//100]
+    n = len(m['blocks'])
+    if (folder/'audio.f32').stat().st_size != n * sum(sizes) * 4:
+        raise ValueError('incomplete stage audio')
+    data = np.fromfile(folder/'audio.f32', dtype='<f4')
+    if not np.isfinite(data).all():
+        raise ValueError('incomplete or non-finite stage audio')
+    streams = np.split(data.reshape(n, -1), np.cumsum(sizes)[:-1], axis=1)
+    final, sr = sf.read(folder/'output.wav')
+    if sr != out or final.shape != (n*sizes[-1],) or not np.isfinite(final).all():
+        raise ValueError('output does not match trace')
+    return m, *streams, final
+
+
+def analyze(folder, lag_ms=0):
+    m, mic, synth, segment, mixed, final = read_trace(folder)
+    blocks = m['blocks']
+    b, region = m['blockF'], m['regionF']
+    ratio = 2 ** (m['pitch']/12)
+    out = m['outputRate']
+
+    def field(name):
+        return np.asarray([block[name] for block in blocks])
+
+    def continuous(x, rate, centers, scale):
+        mono = resample_poly(x.ravel(), 16000, rate)
+        return track(mono[None, :], centers.reshape(1, -1), scale).reshape(centers.shape)
+
+    # A 10 ms output cell samples the actual source frame selected by SOLA.
+    # D/E use the full independent segment; F/G use continuous rendered blocks.
+    t = np.arange(b)[None, :] * 160 + 80
+    offset = field('offset')[:, None]
+    # Choose the frame before rounding the center to the 16 kHz measurement grid.
+    local = t + np.rint(offset * 16000/out).astype(int)
+    index = (t*out + offset*16000) // (160*out)
+    frame = index + m['skip']
+    rows = np.arange(len(blocks))[:, None]
+    absolute = rows * b * 160
+    start = absolute - (region - b) * 160
+    anchor = start + index*160 + m['center16'] - lag_ms*16
+    ref = continuous(mic, 16000, anchor, 1) * ratio
+    shifted = field('shiftedHz')[rows, frame]
+    if not np.allclose(field('rawHz')*ratio, field('shiftedHz'), atol=1e-5, rtol=2e-6):
+        raise ValueError('pitch multiplier mismatch')
+    stages = {
+        'tracker': shifted,
+        'synth': track(resample_poly(synth, 16000, m['modelRate'], axis=1), local, ratio),
+        'src': track(resample_poly(segment, 16000, out, axis=1), local, ratio),
+        'sola': continuous(mixed, out, absolute + t, ratio),
+        'output': continuous(final, out, absolute + t, ratio),
+    }
+    # Keep an explicit all-voiced intersection AND native coverage per stage.
+    common = np.isfinite(ref) & (ref > 0)
+    for values in stages.values():
+        common &= np.isfinite(values) & (values > 0)
+    paired = np.isfinite(shifted) & (shifted > 0)
+    for values in stages.values():
+        paired &= np.isfinite(values) & (values > 0)
+    overlap = np.broadcast_to(t*out < m['fadeSamples']*16000, ref.shape)
+    all_frames = np.ones_like(common)
+    pairs = [('tracker', 'synth'), ('synth', 'src'), ('src', 'sola'), ('sola', 'output')]
+    return dict(tracker=m['tracker'], pitch=m['pitch'], seed=m['seed'], blocks=len(blocks),
+                extraLagMs=lag_ms, gatedBlocks=int(field('gated').sum()),
+                topBins=int((field('coarse')[rows, frame] == 255).sum()),
+                above1100=int((shifted > 1100).sum()), frames=int(ref.size),
+                byStage={k: stats(ref, v, all_frames) for k, v in stages.items()},
+                common={k: stats(ref, v, common) for k, v in stages.items()},
+                transitions={a+'_'+b: stats(stages[a], stages[b], all_frames) for a, b in pairs},
+                pairedTransitions={a+'_'+b: stats(stages[a], stages[b], paired) for a, b in pairs},
+                solaOverlap=stats(stages['src'], stages['sola'], overlap),
+                solaOutside=stats(stages['src'], stages['sola'], ~overlap))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('trace', type=Path)
+    parser.add_argument('--lag-ms', type=int, default=0, help='additional common reference delay')
+    args = parser.parse_args()
+    print(json.dumps(analyze(args.trace, args.lag_ms), indent=2, allow_nan=False))

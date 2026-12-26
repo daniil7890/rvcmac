@@ -33,6 +33,8 @@ usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block 
   --runs N                        runs (default 3)
   --warmup N                      warm-up blocks (default 10)
   --pacing realtime|fast          feed blocks in real time or back to back (default realtime; overload mode always uses a virtual clock)
+  --f0-trace on|off               private stage audio + F0 manifest instead of timing reports
+                                  (default off; on implies one fast run, requires a new --out)
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
   --home DIR                      folder holding models/ (default: searched upward from the current folder)
@@ -51,7 +53,7 @@ struct Options {
         "overload-start", "overload-seconds", "overload-extra-ms",
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
-        "loop-minutes", "home", "out",
+        "loop-minutes", "home", "out", "f0-trace",
     ]
 
     init(_ args: [String]) throws {
@@ -230,7 +232,17 @@ func fmt(_ v: Double) -> String { String(format: "%.1f", v) }
 // MARK: - Run
 
 func runHarness(_ o: Options) throws {
-    guard let home = try o.string("home").map({ URL(fileURLWithPath: $0) }) ?? findHome() else {
+    let mode = o.string("f0-trace") ?? "off"
+    guard ["on", "off"].contains(mode) else { throw HarnessError("--f0-trace expects on or off") }
+    let tracing = mode == "on"
+    if tracing {
+        guard o.string("out") != nil, o.string("loop-minutes") == nil,
+              o.string("overload-extra-ms") == nil, o.string("bypass-at") == nil,
+              (o.string("runs") ?? "1") == "1", (o.string("pacing") ?? "fast") == "fast" else {
+            throw HarnessError("--f0-trace on needs a new --out, one fast run, no loop, overload or bypass")
+        }
+    }
+    guard let home = o.string("home").map({ URL(fileURLWithPath: $0) }) ?? findHome() else {
         throw HarnessError("no models/voices found above the current folder; pass --home")
     }
     RVCMacPaths.homeOverride = home
@@ -247,7 +259,7 @@ func runHarness(_ o: Options) throws {
     let computeNames: [String: ComputeChoice] = ["ane-gpu": .neuralEngine, "ane": .aneOnly, "gpu": .gpu, "cpu": .cpu]
     let computeArg = o.string("compute") ?? "ane-gpu"
     guard let compute = computeNames[computeArg] else { throw HarnessError("--compute: unknown value \(computeArg)") }
-    let pacingArg = o.string("pacing") ?? "realtime"
+    let pacingArg = o.string("pacing") ?? (tracing ? "fast" : "realtime")
     guard pacingArg == "realtime" || pacingArg == "fast" else { throw HarnessError("--pacing: unknown value \(pacingArg)") }
     let realtime = pacingArg == "realtime"
 
@@ -272,7 +284,7 @@ func runHarness(_ o: Options) throws {
     let warmup = try o.int("warmup", 10)
     let seedValue = try o.int("seed", 1)
     let loopMinutes = try o.double("loop-minutes", 0)
-    let runs = loopMinutes > 0 ? 1 : try o.int("runs", 3)
+    let runs = loopMinutes > 0 ? 1 : try o.int("runs", tracing ? 1 : 3)
     guard runs >= 1 else { throw HarnessError("--runs must be at least 1") }
     guard inputBuffer > 0, outputBuffer > 0 else { throw HarnessError("buffer sizes must be positive") }
     guard deviceRate.isFinite, deviceRate > 0, outputRate.isFinite, outputRate > 0 else {
@@ -299,7 +311,16 @@ func runHarness(_ o: Options) throws {
 
     let outDir = o.string("out").map { URL(fileURLWithPath: $0) }
         ?? home.appendingPathComponent("reports/harness/\(ReportStore.stamp())-\(ReportStore.safe(voice.name))-b\(cfg.blockMs)")
-    try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    if tracing {
+        guard (-24...24).contains(params.pitch) else { throw HarnessError("F0 trace requires pitch in -24...24") }
+        guard outputRate.truncatingRemainder(dividingBy: 100) == 0 else {
+            throw HarnessError("F0 trace requires an integral number of output samples per 10 ms")
+        }
+        try FileManager.default.createDirectory(at: outDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+    } else {
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+    }
+    let trace = tracing ? try F0Trace(directory: outDir) : nil
 
     let thermalStart = SystemProbe.thermalName()
     let monitor = ResourceMonitor()
@@ -366,6 +387,7 @@ func runHarness(_ o: Options) throws {
         _ = try silence16.withUnsafeBufferPointer { try pipeline.process($0, params: warmParams, times: &times) }
     }
 
+    pipeline.f0Probe = trace?.probe
     var summaries: [Report.RunSummary] = []
     var hashes: [String] = []
     var maxDiff: Float = 0
@@ -420,6 +442,8 @@ func runHarness(_ o: Options) throws {
                 if gainAt >= 0 && tSec >= gainAt { blockParams.gain = gainTo }
                 let res = try pipeline.process(input.block, params: blockParams, times: &times)
                 wall[recorded] = HostTime.ms(from: wall0, to: HostTime.now())
+                try trace?.append(pipeline, input: input.block, flags: res.flags,
+                                  skipped: skipped16.value, gain: blockParams.gain)
                 input.consumeBlock()
                 totalMs += times[.total]
 
@@ -476,7 +500,18 @@ func runHarness(_ o: Options) throws {
         summaries.append(Report.RunSummary(index: run, blocks: nBlocks, inferredBlocks: runRows.filter { $0.flags.inferred }.count,
                                            wallSeconds: wall, audioSeconds: audioSec, realTimeFactor: totalMs / 1000 / audioSec,
                                            stages: ReportMath.stageDistributions(runRows)))
-        print("run \(run)/\(runs): RTF \(String(format: "%.3f", totalMs / 1000 / audioSec))")
+        if trace == nil {
+            print("run \(run)/\(runs): RTF \(String(format: "%.3f", totalMs / 1000 / audioSec))")
+        }
+    }
+
+    if let trace {
+        try ReportStore.writeWAV(reference, rate: outputRate, to: outDir.appendingPathComponent("output.wav"))
+        try trace.finish(pipeline, seed: seed, params: params, compute: computeArg,
+                         inputRate: deviceRate, warmup: warmup,
+                         commit: gitCommit(in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)))
+        print("F0 trace: \(recorded) blocks, private audio included. Timing metrics disabled.")
+        return
     }
 
     // Queue model, per run.

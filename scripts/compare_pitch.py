@@ -59,12 +59,17 @@ def paired(reference, outputs, ratio, lag):
     metrics = []
     if mask.sum() >= 20:
         for fo, _ in outputs:
-            err = np.abs(1200*np.log2(fo[lag:lag+n][mask] / (fi[:n][mask]*ratio)))
+            signed = 1200*np.log2(fo[lag:lag+n][mask] / (fi[:n][mask]*ratio))
+            err = np.abs(signed)
             # Keep historical gt100, and report a strict count without sub-microcent
             # rounding noise at the 100-cent boundary of pYIN's 10-cent grid.
             metrics.append(dict(median=float(np.median(err)), gt100=float((err > 100).mean()),
                                 gt100Strict=float((np.round(err, 6) > 100).mean()),
-                                gt600=float((err > 600).mean())))
+                                gt600=float((err > 600).mean()),
+                                above600=int((np.round(signed, 6) > 600).sum()),
+                                belowMinus600=int((np.round(signed, 6) < -600).sum()),
+                                nearUpperOctave=int((np.round(np.abs(signed-1200), 6) <= 100).sum()),
+                                nearLowerOctave=int((np.round(np.abs(signed+1200), 6) <= 100).sum())))
     return dict(lagMs=lag*10, referenceVoiced=ref_count, ownPairs=counts,
                 sharedPairs=int(mask.sum()), metrics=metrics, voicing=voicing)
 
@@ -110,6 +115,8 @@ def compare(first, second, source, lag_ms, also=(), include_pre_sola=False):
     stages = load("f0_stages")
     q = load("quality_gate")
     traces = [stages.read_trace(folder) for folder in (first, second, *also)]
+    if any('controlHz' in trace[0] for trace in traces):
+        raise ValueError("use synth_control.py for fixed F0 traces")
     a = traces[0]
     for key in ("seed", "pitch", "inputRate", "outputRate", "modelRate", "blockF", "skip",
                 "regionF", "fadeSamples", "indexRatio", "protect", "gateDB", "gateHysteresisDB",

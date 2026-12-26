@@ -38,6 +38,7 @@ usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block 
   --swiftf0-center16 N             trace-only SwiftF0 calibration: -272 (default) or -368
   --swiftf0-threshold X           trace-only SwiftF0 confidence threshold (0 < X <= 1)
   --swiftf0-hold-threshold X      trace-only sustain threshold (0 < X <= onset, default onset)
+  --synth-f0-hz HZ                trace-only constant before shift (65...520 Hz, --protect 0.5)
   --nsf-phase reset|carry         trace-only phase experiment (default reset)
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
@@ -58,6 +59,7 @@ struct Options {
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
         "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16", "swiftf0-threshold", "swiftf0-hold-threshold", "nsf-phase",
+        "synth-f0-hz",
     ]
 
     init(_ args: [String]) throws {
@@ -355,8 +357,18 @@ func runHarness(_ o: Options) throws {
             throw HarnessError("--nsf-phase requires a trace with default tracker calibration and reset or carry")
         }
     }
+    var controlHz: Float?
+    if o.string("synth-f0-hz") != nil {
+        guard tracing, params.protect == 0.5, center16 == nil, threshold == nil,
+              holdThreshold == nil, phase == "reset",
+              let hz = F0Probe.validControlHz(try o.double("synth-f0-hz", 0), pitch: params.pitch) else {
+            throw HarnessError("--synth-f0-hz requires trace, --protect 0.5, default calibration, reset phase, 65...520 Hz before shift and 65...1040 Hz after")
+        }
+        controlHz = hz
+    }
     let trace = tracing ? try F0Trace(directory: outDir, swiftF0Center16: center16,
-                                      threshold: threshold, holdThreshold: holdThreshold, carryPhase: phase == "carry") : nil
+                                      threshold: threshold, holdThreshold: holdThreshold, carryPhase: phase == "carry",
+                                      controlHz: controlHz) : nil
 
     let thermalStart = SystemProbe.thermalName()
     let monitor = ResourceMonitor()

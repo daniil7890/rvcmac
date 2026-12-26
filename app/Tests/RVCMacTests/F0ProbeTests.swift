@@ -2,6 +2,29 @@
 import XCTest
 
 final class F0ProbeTests: XCTestCase {
+    func testFixedPitchRangeBeforeAndAfterShift() {
+        for value: Double in [0, 64.9, 521, .infinity, .nan] {
+            XCTAssertNil(F0Probe.validControlHz(value, pitch: 0))
+        }
+        XCTAssertEqual(F0Probe.validControlHz(65, pitch: 0), 65)
+        XCTAssertEqual(F0Probe.validControlHz(520, pitch: 12), 520)
+        XCTAssertNil(F0Probe.validControlHz(520, pitch: 13))
+        XCTAssertNil(F0Probe.validControlHz(110, pitch: -12))
+        XCTAssertNil(F0Probe.validControlHz(100, pitch: 25))
+    }
+
+    func testFixedPitchChangesWholeRequestButKeepsOriginalTracker() {
+        var pitch: [Float] = [0, 110, 125, 0, 200]
+        let normal = F0Probe()
+        normal.applyControl(to: &pitch, ratio: 2)
+        XCTAssertEqual(pitch, [0, 110, 125, 0, 200])
+        let controlled = F0Probe(controlHz: 220)
+        controlled.decodedHz = pitch
+        controlled.applyControl(to: &pitch, ratio: 2)
+        XCTAssertEqual(pitch, [Float](repeating: 440, count: 5))
+        XCTAssertEqual(controlled.decodedHz, [0, 110, 125, 0, 200])
+    }
+
     func testPreShiftAndPreGateValuesSurviveBufferReuse() {
         let probe = F0Probe()
         probe.begin(frames: 2)

@@ -278,6 +278,7 @@ package final class VoicePipeline {
         // 3. features: index retrieval on 20 ms frames, x2 upscale to 10 ms frames, protect
         t = nowNs()
         buildFeatures(s, params: p)
+        f0Probe?.applyControl(to: &f0, ratio: shift)
         times[.features] = msSince(t)
 
         // 4. coarse pitch for the encoder, NSF excitation (same maths as RVC SineGen), prior noise

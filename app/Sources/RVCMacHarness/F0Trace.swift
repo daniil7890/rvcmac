@@ -1,3 +1,5 @@
+import CoreML
+import CryptoKit
 import Foundation
 import RVCMacEngine
 import RVCMacCore
@@ -12,6 +14,7 @@ final class F0Trace {
         let rawHz, shiftedHz, confidence: [Float]
         let coarse: [Int32]
         let phase: [Double]
+        let phoneSHA256, noiseSHA256, sineSHA256: String
     }
 
     struct Manifest: Encodable {
@@ -29,6 +32,7 @@ final class F0Trace {
         let threshold: Double
         let holdThreshold: Double?
         let nsfPhase: String
+        let controlHz: Float?
         let blocks: [FrameBlock]
     }
 
@@ -37,9 +41,10 @@ final class F0Trace {
     private let file: FileHandle
     private var blocks: [FrameBlock] = []
 
-    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, carryPhase: Bool) throws {
+    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, carryPhase: Bool,
+         controlHz: Float?) throws {
         probe = F0Probe(swiftF0Center16: swiftF0Center16, swiftF0Threshold: threshold,
-                        swiftF0HoldThreshold: holdThreshold, carryNSFPhase: carryPhase)
+                        swiftF0HoldThreshold: holdThreshold, carryNSFPhase: carryPhase, controlHz: controlHz)
         self.directory = directory
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -62,10 +67,20 @@ final class F0Trace {
             throw HarnessError("invalid or discontinuous F0 trace at block \(blocks.count)")
         }
 
+        // Contiguous Float32 inputs allocated by ModelState. Fingerprints stay
+        // inside the private trace. No tensors, source paths or model identifiers.
+        func digest(_ array: MLMultiArray) -> String {
+            let bytes = UnsafeRawBufferPointer(start: array.dataPointer,
+                                               count: array.count * MemoryLayout<Float>.stride)
+            return SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+        }
+        let state = pipeline.state
         blocks.append(FrameBlock(start16: blocks.count * pipeline.block16, offset: pipeline.lastOffset,
                                  gated: flags.contains(.gated), gain: gain, rawHz: probe.decodedHz,
                                  shiftedHz: probe.shiftedHz, confidence: probe.confidence,
-                                 coarse: probe.coarse, phase: probe.phase))
+                                 coarse: probe.coarse, phase: probe.phase,
+                                 phoneSHA256: digest(state.phoneArray), noiseSHA256: digest(state.noiseArray),
+                                 sineSHA256: digest(state.sineArray)))
         // Little-endian Float32 on supported Macs. One write per block.
         var data = Data(buffer: input)
         for samples in [pipeline.state.audio, probe.segment, probe.mixed] {
@@ -89,7 +104,8 @@ final class F0Trace {
                                 regionF: cfg.R, fadeSamples: pipeline.cf,
                                 threshold: probe.swiftF0Threshold.map(Double.init) ?? model.pitchThreshold,
                                 holdThreshold: probe.swiftF0HoldThreshold.map(Double.init),
-                                nsfPhase: probe.carryNSFPhase ? "carry" : "reset", blocks: blocks)
+                                nsfPhase: probe.carryNSFPhase ? "carry" : "reset",
+                                controlHz: probe.controlHz, blocks: blocks)
         try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("manifest.json"),
                                                  options: .atomic)
     }

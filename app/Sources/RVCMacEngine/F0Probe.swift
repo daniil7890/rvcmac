@@ -17,6 +17,19 @@ package final class F0Probe {
     package let swiftF0Threshold: Float?
     package let swiftF0HoldThreshold: Float?
     package let carryNSFPhase: Bool
+    package let controlHz: Float?
+
+    package static func validControlHz(_ value: Double, pitch: Int) -> Float? {
+        guard (-24...24).contains(pitch), (65...520).contains(value),
+              (65...1040).contains(value * exp2(Double(pitch) / 12)) else { return nil }
+        return Float(value)
+    }
+
+    /// The feature builder has already consumed the original voicing mask.
+    func applyControl(to shifted: inout [Float], ratio: Float) {
+        guard let hz = controlHz else { return }
+        for i in shifted.indices { shifted[i] = hz * ratio }
+    }
 
     package static func validThreshold(_ value: Double) -> Float? {
         let f = Float(value)
@@ -24,7 +37,8 @@ package final class F0Probe {
     }
 
     package init(swiftF0Center16: Int? = nil, swiftF0Threshold: Float? = nil,
-                 swiftF0HoldThreshold: Float? = nil, carryNSFPhase: Bool = false) {
+                 swiftF0HoldThreshold: Float? = nil, carryNSFPhase: Bool = false, controlHz: Float? = nil) {
+        self.controlHz = controlHz
         self.swiftF0HoldThreshold = swiftF0HoldThreshold
         self.carryNSFPhase = carryNSFPhase
         self.swiftF0Threshold = swiftF0Threshold

@@ -211,11 +211,92 @@ class TestPitchPairs(unittest.TestCase):
         result = self.compare.paired(ref, outputs, 1, 0)
         self.assertEqual([x["gt100Strict"] for x in result["metrics"]], [0, 0, 1])
 
+    def test_tail_direction_excludes_exact_boundaries(self):
+        ref = (np.full(30, 200.), np.ones(30, bool))
+        cents = np.array([600, -600, 610, -610, 1200, -1200] * 5)
+        out = (ref[0] * 2**(cents/1200), ref[1])
+        metrics = self.compare.paired(ref, [out, ref], 1, 0)['metrics'][0]
+        self.assertEqual((metrics['above600'], metrics['belowMinus600']), (10, 10))
+        self.assertEqual((metrics['nearUpperOctave'], metrics['nearLowerOctave']), (5, 5))
+
     def test_too_few_pairs_give_no_verdict(self):
         x = (np.full(15, 220.), np.ones(15, bool))
         self.assertEqual(self.compare.paired(x, [x, x], 1, 0)["metrics"], [])
         with self.assertRaises(ValueError):
             self.compare.paired(x, [x, x], 1, 20)
+
+
+class TestSynthControl(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('synth_control', Path(__file__).with_name('synth_control.py'))
+        self.sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.sc)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+
+    def controlled(self, hz=440):
+        m = fixture(self.folder, synth_hz=hz)
+        m.update(controlHz=220, protect=0.5, nsfPhase='reset', compute='cpu',
+                 inputRate=16000, indexRatio=0.75, gateDB=-60, gateHysteresisDB=6,
+                 gateHoldMs=200, warmup=10)
+        for block in m['blocks']:
+            block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64,
+                         gain=1, rawHz=[180]*16)
+        (self.folder/'manifest.json').write_text(json.dumps(m))
+        return stages.read_trace(self.folder)
+
+    def test_control_target_is_not_the_original_tracker(self):
+        result = self.sc.measure(self.controlled())
+        self.assertEqual(result['targetHz'], 440)
+        self.assertGreater(result['ac']['pairs'], 20)
+        self.assertEqual(result['ac']['gt100'], 0)
+        self.assertEqual(result['yin']['gt100'], 0)
+        with self.assertRaises(ValueError):
+            stages.analyze(self.folder)
+        wrong = self.sc.measure(self.controlled(220))
+        self.assertEqual(wrong['ac']['octaveDown'], wrong['cells'])
+        self.assertEqual(wrong['bothWrong'], wrong['cells'])
+
+    def test_tensor_checks_refuse_unknown_or_changed_inputs(self):
+        a, b = self.controlled(), self.controlled()
+        self.assertTrue(all(self.sc.match_inputs(a, b).values()))
+        block = b[0]['blocks'][0]
+        block['sineSHA256'] = 'f'*64
+        self.assertFalse(self.sc.match_inputs(a, b)['samePitchInputs'])
+        for key in ('phoneSHA256', 'noiseSHA256'):
+            original = block[key]
+            for value in ('', '0'*64):
+                block[key] = value
+                with self.assertRaises(ValueError):
+                    self.sc.match_inputs(a, b)
+            block[key] = original
+        b[1][0, 0] += 1
+        with self.assertRaises(ValueError):
+            self.sc.match_inputs(a, b)
+
+    def test_control_rejects_bad_metadata_and_pitch(self):
+        meta = self.controlled()[0]
+        for key, value in [('protect', 0.33), ('controlHz', 0), ('controlHz', 330),
+                           ('nsfPhase', 'carry'), ('controlHz', float('nan'))]:
+            (self.folder/'manifest.json').write_text(json.dumps({**meta, key: value}))
+            with self.assertRaises(ValueError):
+                stages.read_trace(self.folder)
+
+    def test_natural_windows_have_disjoint_groups(self):
+        fixture(self.folder)
+        t = stages.read_trace(self.folder)
+        result = self.sc.natural(t)
+        self.assertEqual(result['stable']['requested'], 56)
+        self.assertEqual(result['stable']['gt100'], 0)
+        for block in t[0]['blocks']:
+            block['rawHz'][7] = block['shiftedHz'][7] = 0
+            block['rawHz'][12] = 330
+            block['shiftedHz'][12] = 660
+        result = self.sc.natural(t)
+        self.assertGreater(result['boundary']['requested'], 0)
+        self.assertGreater(result['moving']['requested'], 0)
+        self.assertEqual(sum(r['requested'] for r in result.values()), 48)
 
 
 if __name__ == '__main__':

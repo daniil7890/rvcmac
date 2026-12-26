@@ -79,6 +79,15 @@ def read_trace(folder):
         hold, onset = np.float32(hold), np.float32(onset)
         if hold == 0:
             raise ValueError('SwiftF0 hold threshold underflow')
+    if 'controlHz' in m:
+        hz = m['controlHz']
+        if (type(hz) not in (float, int) or not 65 <= hz <= 520
+                or m.get('protect') != 0.5 or phase_mode != 'reset'
+                or 'holdThreshold' in m or m['center16'] != -272):
+            raise ValueError('invalid fixed F0 settings')
+        target = hz * 2**(m['pitch']/12)
+        if not 65-1e-4 <= target <= 1040+1e-4:
+            raise ValueError('fixed F0 outside supported range')
     expected_phase = 0
     for i, block in enumerate(m['blocks']):
         if (block['start16'] != i*b*160 or block['offset'] < 0 or
@@ -97,6 +106,8 @@ def read_trace(folder):
                 active = np.float32(score) >= (hold if active else onset)
                 if not 0 <= score <= 1 or hz < 0 or active != (hz > 0):
                     raise ValueError('SwiftF0 voicing does not match thresholds')
+        if 'controlHz' in m and not np.allclose(block['shiftedHz'], target, rtol=2e-6, atol=1e-5):
+            raise ValueError('wrong fixed F0')
         if block['phase'][0] != expected_phase:
             raise ValueError('NSF phase does not match block advance')
         if phase_mode == 'carry':
@@ -117,6 +128,8 @@ def read_trace(folder):
 
 def analyze(folder, lag_ms=0):
     m, mic, synth, segment, mixed, final = read_trace(folder)
+    if 'controlHz' in m:
+        raise ValueError('use synth_control.py for fixed F0 traces')
     blocks = m['blocks']
     b, region = m['blockF'], m['regionF']
     ratio = 2 ** (m['pitch']/12)

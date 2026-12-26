@@ -27,6 +27,7 @@ final class F0Trace {
         let seed: UInt64
         let pitch, modelRate, outputRate, blockF, skip, regionF, fadeSamples: Int
         let threshold: Double
+        let holdThreshold: Double?
         let nsfPhase: String
         let blocks: [FrameBlock]
     }
@@ -36,8 +37,9 @@ final class F0Trace {
     private let file: FileHandle
     private var blocks: [FrameBlock] = []
 
-    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, carryPhase: Bool) throws {
-        probe = F0Probe(swiftF0Center16: swiftF0Center16, swiftF0Threshold: threshold, carryNSFPhase: carryPhase)
+    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, carryPhase: Bool) throws {
+        probe = F0Probe(swiftF0Center16: swiftF0Center16, swiftF0Threshold: threshold,
+                        swiftF0HoldThreshold: holdThreshold, carryNSFPhase: carryPhase)
         self.directory = directory
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -86,6 +88,7 @@ final class F0Trace {
                                 outputRate: Int(pipeline.outRate), blockF: cfg.blockF, skip: cfg.skip,
                                 regionF: cfg.R, fadeSamples: pipeline.cf,
                                 threshold: probe.swiftF0Threshold.map(Double.init) ?? model.pitchThreshold,
+                                holdThreshold: probe.swiftF0HoldThreshold.map(Double.init),
                                 nsfPhase: probe.carryNSFPhase ? "carry" : "reset", blocks: blocks)
         try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("manifest.json"),
                                                  options: .atomic)

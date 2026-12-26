@@ -5,6 +5,8 @@ import Foundation
 package enum PitchTracker: String {
     case fcpe, swiftf0
 
+    package static let swiftF0DefaultThreshold = 0.5
+
     var files: [String] {
         switch self {
         case .fcpe: return ["fcpe.json", "fcpe.mlpackage"]
@@ -30,7 +32,7 @@ struct SwiftF0Metadata: Decodable {
 
     func validate(samples: Int) throws {
         guard kind == "swiftf0", version == 1, n == samples, n >= 256, hop == 256,
-              frames == n / 256, center16 == -272, threshold == 0.5,
+              frames == n / 256, center16 == -272, threshold == PitchTracker.swiftF0DefaultThreshold,
               weightsSha256 == "6385e8c2ebc3872e82c9ff5946228de44cd3be77a750ea53698b7dbfe94b0a22"
         else { throw PitchFailure.metadata }
     }
@@ -84,6 +86,22 @@ enum SwiftF0Decoder {
                 if peak < 1e-3 { confidence[i] = 0 }
             }
         }
+        // Trace-only hysteresis on the 16 ms lattice. Replay the history within
+        // this window, never feed the overlapping tail back into the next one.
+        let mask: [Bool]?
+        if let hold = probe?.swiftF0HoldThreshold {
+            guard hold > 0, hold <= threshold else { throw PitchFailure.metadata }
+            var active = false
+            mask = confidence.map { score in
+                active = score >= (active ? hold : threshold)
+                return active
+            }
+        } else {
+            mask = nil
+        }
+        func voiced(_ index: Int) -> Bool {
+            mask?[index] ?? (confidence[index] >= threshold)
+        }
         let center = probe?.swiftF0Center16 ?? meta.center16
         for t in output.indices {
             let sample = t*160 + center
@@ -92,9 +110,9 @@ enum SwiftF0Decoder {
             let fraction = pos - Float(left)
             let nearest = fraction < 0.5 ? left : right
             probe?.confidence[t] = confidence[nearest]
-            if confidence[nearest] < threshold {
+            if !voiced(nearest) {
                 output[t] = 0
-            } else if confidence[left] >= threshold && confidence[right] >= threshold {
+            } else if voiced(left) && voiced(right) {
                 output[t] = expf(logf(pitch[left]) * (1-fraction) + logf(pitch[right]) * fraction)
             } else {
                 output[t] = pitch[nearest]

@@ -11,12 +11,13 @@ final class PitchTrackerTests: XCTestCase {
     }
 
     private func decode(_ pitch: [Float], confidence: [Float], audio: [Float]? = nil,
-                        hop: Int = 256) throws -> [Float] {
+                        hop: Int = 256, probe: F0Probe? = nil) throws -> [Float] {
         var c = confidence
         let input = audio ?? [Float](repeating: 0.2, count: 1280)
         var out = [Float](repeating: .nan, count: input.count/160)
+        probe?.begin(frames: out.count)
         try SwiftF0Decoder.decode(audio: input, pitch: pitch, confidence: &c,
-                                  output: &out, meta: metadata(n: input.count, hop: hop), probe: nil)
+                                  output: &out, meta: metadata(n: input.count, hop: hop), probe: probe)
         return out
     }
 
@@ -83,6 +84,42 @@ final class PitchTrackerTests: XCTestCase {
         }
         let normal = try decode(pitch, confidence: [0.2, 0.19, 0.3, 0.3, 0.3])
         XCTAssertTrue(normal.allSatisfy { $0 == 0 })
+    }
+
+    func testHoldNeedsOnsetAndReleasesBelowThreshold() throws {
+        let probe = F0Probe(swiftF0HoldThreshold: 0.2)
+        let out = try decode([100, 200, 400, 800, 900],
+                             confidence: [0.4, 0.5, 0.2, 0.19, 0.4], probe: probe)
+        // Nearest native frames are 0, 0, 0, 1, 1, 2, 3, 3.
+        XCTAssertEqual(out.map { $0 > 0 }, [false, false, false, true, true, true, false, false])
+        XCTAssertEqual(out[3], 200)  // rejected left neighbour
+        XCTAssertEqual(out[4], 200 * exp2f(112.0 / 256), accuracy: 0.002)
+        XCTAssertEqual(out[5], 400)  // rejected right neighbour
+        XCTAssertEqual(probe.confidence, [0.4, 0.4, 0.4, 0.5, 0.5, 0.2, 0.19, 0.19])
+    }
+
+    func testHoldResetsAtSilenceAndReplaysEachOverlappingWindow() throws {
+        let probe = F0Probe(swiftF0Threshold: 0.35, swiftF0HoldThreshold: 0.2)
+        let pitch = [Float](repeating: 220, count: 5)
+        let conf: [Float] = [0.35, 0.3, 0.3, 0.3, 0.3]
+        XCTAssertTrue(try decode(pitch, confidence: conf, probe: probe).allSatisfy { $0 > 0 })
+        let weak = try decode(pitch, confidence: [Float](repeating: 0.3, count: 5), probe: probe)
+        XCTAssertTrue(weak.allSatisfy { $0 == 0 })
+        var samples = [Float](repeating: 0.1, count: 1280)
+        for i in 256..<512 { samples[i] = 0 }
+        let out = try decode(pitch, confidence: conf, audio: samples, probe: probe)
+        XCTAssertTrue(out.prefix(3).allSatisfy { $0 > 0 })
+        XCTAssertTrue(out.dropFirst(3).allSatisfy { $0 == 0 })
+    }
+
+    func testEqualThresholdsMatchSingleThresholdAndInvalidHoldFails() throws {
+        let pitch: [Float] = [220, 200, 300, 210, 230]
+        let conf: [Float] = [0.5, 0.7, 0.49, 0.5, 0]
+        let original = try decode(pitch, confidence: conf)
+        XCTAssertEqual(try decode(pitch, confidence: conf, probe: F0Probe(swiftF0HoldThreshold: 0.5)), original)
+        for value: Float in [0, -0.1, .nan, .infinity, Float(0.5).nextUp] {
+            XCTAssertThrowsError(try decode(pitch, confidence: conf, probe: F0Probe(swiftF0HoldThreshold: value)))
+        }
     }
 
     func testInvalidDataCannotReachLogarithm() {

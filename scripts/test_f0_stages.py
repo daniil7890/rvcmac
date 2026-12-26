@@ -98,6 +98,25 @@ class TestF0Stages(unittest.TestCase):
         with self.assertRaises(ValueError):
             stages.read_trace(self.folder)
 
+    def test_hysteresis_trace_must_replay_from_each_window_start(self):
+        m = fixture(self.folder)
+        manifest = self.folder/'manifest.json'
+        m.update(tracker='swiftf0', threshold=0.5, holdThreshold=float(np.float32(0.2)))
+        m['blocks'][0]['confidence'][4] = 0.2
+        manifest.write_text(json.dumps(m))
+        stages.read_trace(self.folder)
+        for key, value in [('tracker', 'fcpe'), ('holdThreshold', 0), ('holdThreshold', 0.51),
+                           ('holdThreshold', None), ('holdThreshold', 1e-80),
+                           ('nsfPhase', 'carry'), ('center16', -368)]:
+            with self.subTest(key=key, value=value):
+                manifest.write_text(json.dumps({**m, key: value}))
+                with self.assertRaises(ValueError):
+                    stages.read_trace(self.folder)
+        m['blocks'][1]['confidence'][0] = 0.21
+        manifest.write_text(json.dumps(m))
+        with self.assertRaises(ValueError):
+            stages.read_trace(self.folder)
+
     def test_truncated_audio_is_rejected(self):
         fixture(self.folder)
         (self.folder/'audio.f32').write_bytes(b'')
@@ -110,6 +129,39 @@ class TestPitchPairs(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('compare_pitch', Path(__file__).with_name('compare_pitch.py'))
         self.compare = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.compare)
+
+    def test_pre_sola_is_independent_of_selected_offset_and_detects_wrong_pitch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            normal = stages.read_trace(folder)
+            fixture(folder, synth_hz=220)
+            wrong = stages.read_trace(folder)
+            for block in wrong[0]['blocks']:
+                block['offset'] = 0
+            result = self.compare.pre_sola(stages, [normal, wrong])
+            self.assertEqual(result['cells'], 80)
+            self.assertGreater(result['sharedPairs'], 20)
+            self.assertLess(result['supported'], result['cells'])
+            a, b = result['metrics']
+            self.assertEqual(a['trackerSynth']['gt100'], 0)
+            self.assertEqual(b['trackerSynth']['gt100'], 1)
+            self.assertEqual(a['inputTracker'], b['inputTracker'])
+            self.assertEqual(a['inputSynth']['pairs'], result['sharedPairs'])
+            wrong[0]['center16'] = -368
+            with self.assertRaises(ValueError):
+                self.compare.pre_sola(stages, [normal, wrong])
+
+    def test_pre_sola_rejects_bad_multiplier_and_handles_missing_voicing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            t = stages.read_trace(folder)
+            t[2].fill(0)
+            self.assertEqual(self.compare.pre_sola(stages, [t])['metrics'], [])
+            t[0]['blocks'][0]['shiftedHz'] = [0]*16
+            with self.assertRaises(ValueError):
+                self.compare.pre_sola(stages, [t])
 
     def test_shared_lag_excludes_frames_missing_from_either_output(self):
         ref = (np.full(30, 200.), np.ones(30, bool))

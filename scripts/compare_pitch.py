@@ -69,7 +69,44 @@ def paired(reference, outputs, ratio, lag):
                 sharedPairs=int(mask.sum()), metrics=metrics, voicing=voicing)
 
 
-def compare(first, second, source, lag_ms, also=()):
+def pre_sola(stages, traces):
+    """Compare the same central excitation and synth frames before offset selection."""
+    m, mic = traces[0][:2]
+    if any(t[0]['center16'] != m['center16'] for t in traces[1:]):
+        raise ValueError('pre-SOLA comparison requires identical tracker centers')
+    b, region, skip = m['blockF'], m['regionF'], m['skip']
+    ratio = 2 ** (m['pitch']/12)
+    # Take exactly B frames per window, with no duplication across windows.
+    index = np.arange(b) + (region-b)//2
+    shape = (len(m['blocks']), b)
+    cells = np.broadcast_to(index*160 + 80, shape)
+    start = (np.arange(shape[0])[:, None]*b - (region-b))*160
+    anchors = start + index*160 + m['center16']
+    ref = stages.track(mic.reshape(1, -1), anchors.reshape(1, -1), 1).reshape(shape)*ratio
+    supported = np.isfinite(ref)
+    pairs = []
+    for meta, _, synth, *_ in traces:
+        shifted = np.asarray([block['shiftedHz'] for block in meta['blocks']])[:, skip+index]
+        raw = np.asarray([block['rawHz'] for block in meta['blocks']])[:, skip+index]
+        if not np.allclose(raw*ratio, shifted, atol=1e-5, rtol=2e-6):
+            raise ValueError('pitch multiplier mismatch')
+        audio = stages.resample_poly(synth, 16000, m['modelRate'], axis=1)
+        hz = stages.track(audio, cells, ratio)
+        supported &= np.isfinite(hz)
+        pairs.append((shifted, hz))
+    common = supported & (ref > 0)
+    for shifted, hz in pairs:
+        common &= (shifted > 0) & (hz > 0)
+    return dict(cells=int(ref.size), supported=int(supported.sum()), sharedPairs=int(common.sum()),
+                coverage=[dict(tracker=stages.stats(ref, f, supported),
+                               synth=stages.stats(ref, y, supported)) for f, y in pairs],
+                metrics=[dict(inputTracker=stages.stats(ref, f, common),
+                              inputSynth=stages.stats(ref, y, common),
+                              trackerSynth=stages.stats(f, y, common))
+                         for f, y in pairs] if common.sum() >= 20 else [])
+
+
+def compare(first, second, source, lag_ms, also=(), include_pre_sola=False):
     stages = load("f0_stages")
     q = load("quality_gate")
     traces = [stages.read_trace(folder) for folder in (first, second, *also)]
@@ -90,9 +127,13 @@ def compare(first, second, source, lag_ms, also=()):
     reference = q.pyin(q.load(source), q.FMIN, q.FMAX)
     outputs = [q.pyin(trace[-1], q.FMIN*ratio, q.FMAX*ratio) for trace in traces]
     result = paired(reference, outputs, ratio, lag_ms//10)
+    if include_pre_sola:
+        result["preSola"] = pre_sola(stages, traces)
     result["trackers"] = [t[0]["tracker"] for t in traces]
     result["nsfPhase"] = [t[0].get("nsfPhase", "reset") for t in traces]
     result["thresholds"] = [t[0]["threshold"] for t in traces]
+    result["holdThresholds"] = [t[0].get("holdThreshold", t[0]["threshold"])
+                                if t[0]["tracker"] == "swiftf0" else None for t in traces]
     result["centers16"] = [t[0]["center16"] for t in traces]
     return result
 
@@ -102,7 +143,8 @@ if __name__ == "__main__":
     parser.add_argument("first", type=Path)
     parser.add_argument("second", type=Path)
     parser.add_argument("--also", type=Path, action="append", default=[], help="additional trace, same mask")
+    parser.add_argument("--pre-sola", action="store_true", help="compare fixed cells before SOLA selection")
     parser.add_argument("--ref", type=Path, required=True)
     parser.add_argument("--lag-ms", type=int, required=True)
     args = parser.parse_args()
-    print(json.dumps(compare(args.first, args.second, args.ref, args.lag_ms, args.also), allow_nan=False))
+    print(json.dumps(compare(args.first, args.second, args.ref, args.lag_ms, args.also, args.pre_sola), allow_nan=False))

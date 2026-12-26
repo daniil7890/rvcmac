@@ -68,6 +68,17 @@ def read_trace(folder):
     phase_mode = m.get('nsfPhase', 'reset')
     if phase_mode not in ('reset', 'carry'):
         raise ValueError('unknown NSF phase mode')
+    if 'holdThreshold' in m:
+        hold, onset = m['holdThreshold'], m.get('threshold')
+        if (m['tracker'] != 'swiftf0' or phase_mode != 'reset' or m['center16'] != -272
+                or type(hold) not in (int, float) or type(onset) not in (int, float)
+                or not 0 < hold <= onset <= 1):
+            raise ValueError('invalid SwiftF0 hysteresis settings')
+        # Scores were encoded as Float, thresholds as widened Float -> Double.
+        # Compare on the same lattice as the Swift decoder at exact boundaries.
+        hold, onset = np.float32(hold), np.float32(onset)
+        if hold == 0:
+            raise ValueError('SwiftF0 hold threshold underflow')
     expected_phase = 0
     for i, block in enumerate(m['blocks']):
         if (block['start16'] != i*b*160 or block['offset'] < 0 or
@@ -78,6 +89,14 @@ def read_trace(folder):
             count = region + 1 if field == 'phase' else skip + region
             if len(values) != count or not np.isfinite(values).all():
                 raise ValueError('invalid frame data: ' + field)
+        if 'holdThreshold' in m:
+            # At 10 ms the nearest 16 ms lattice point may repeat, never skip.
+            # Repeated scores preserve the same state for hold <= onset.
+            active = False
+            for score, hz in zip(block['confidence'], block['rawHz']):
+                active = np.float32(score) >= (hold if active else onset)
+                if not 0 <= score <= 1 or hz < 0 or active != (hz > 0):
+                    raise ValueError('SwiftF0 voicing does not match thresholds')
         if block['phase'][0] != expected_phase:
             raise ValueError('NSF phase does not match block advance')
         if phase_mode == 'carry':

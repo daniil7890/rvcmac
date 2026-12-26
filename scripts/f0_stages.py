@@ -56,6 +56,23 @@ def stats(ref, measured, mask):
     return result
 
 
+def control_curve(pattern, frame):
+    t = frame % 46
+    high = t >= 23
+    if pattern == 'constant':
+        return np.ones_like(t, dtype=float)
+    if pattern == 'gap':
+        return (~high).astype(float)
+    if pattern == 'step':
+        return np.where(high, 1.5, 1.)
+    if pattern != 'glide':
+        raise ValueError('unknown control pattern')
+    # Midpoints of eight log-frequency steps centred on each transition.
+    d = np.minimum(t % 23, 22-t % 23)
+    weight = np.minimum(1, .5 + (d+.5)/8)
+    return 1.5**np.where(high, weight, 1-weight)
+
+
 def read_trace(folder):
     m = json.loads((folder/'manifest.json').read_text())
     if m['schema'] != 1 or m['hop16'] != 160 or not m['blocks']:
@@ -79,6 +96,9 @@ def read_trace(folder):
         hold, onset = np.float32(hold), np.float32(onset)
         if hold == 0:
             raise ValueError('SwiftF0 hold threshold underflow')
+    pattern = m.get('controlPattern', 'constant')
+    if 'controlPattern' in m and 'controlHz' not in m:
+        raise ValueError('pattern without control frequency')
     if 'controlHz' in m:
         hz = m['controlHz']
         if (type(hz) not in (float, int) or not 65 <= hz <= 520
@@ -86,7 +106,8 @@ def read_trace(folder):
                 or 'holdThreshold' in m or m['center16'] != -272):
             raise ValueError('invalid fixed F0 settings')
         target = hz * 2**(m['pitch']/12)
-        if not 65-1e-4 <= target <= 1040+1e-4:
+        peak = target * (1.5 if pattern in ('step', 'glide') else 1)
+        if target < 65-1e-4 or peak > 1040+1e-4:
             raise ValueError('fixed F0 outside supported range')
     expected_phase = 0
     for i, block in enumerate(m['blocks']):
@@ -106,8 +127,10 @@ def read_trace(folder):
                 active = np.float32(score) >= (hold if active else onset)
                 if not 0 <= score <= 1 or hz < 0 or active != (hz > 0):
                     raise ValueError('SwiftF0 voicing does not match thresholds')
-        if 'controlHz' in m and not np.allclose(block['shiftedHz'], target, rtol=2e-6, atol=1e-5):
-            raise ValueError('wrong fixed F0')
+        if 'controlHz' in m:
+            frames = (i+1)*b - (region+skip) + np.arange(region+skip)
+            if not np.allclose(block['shiftedHz'], target*control_curve(pattern, frames), rtol=2e-6, atol=1e-5):
+                raise ValueError('wrong control F0')
         if block['phase'][0] != expected_phase:
             raise ValueError('NSF phase does not match block advance')
         if phase_mode == 'carry':
@@ -129,7 +152,7 @@ def read_trace(folder):
 def analyze(folder, lag_ms=0):
     m, mic, synth, segment, mixed, final = read_trace(folder)
     if 'controlHz' in m:
-        raise ValueError('use synth_control.py for fixed F0 traces')
+        raise ValueError('use synth_control.py for controlled F0 traces')
     blocks = m['blocks']
     b, region = m['blockF'], m['regionF']
     ratio = 2 ** (m['pitch']/12)

@@ -299,5 +299,60 @@ class TestSynthControl(unittest.TestCase):
         self.assertEqual(sum(r['requested'] for r in result.values()), 48)
 
 
+class TestPitchTransitions(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('pitch_transitions', Path(__file__).with_name('pitch_transitions.py'))
+        self.pt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.pt)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def trace(self, pattern):
+        folder = self.root/pattern
+        folder.mkdir()
+        m = fixture(folder)
+        m.update(controlHz=220, controlPattern=pattern, threshold=0.006, protect=0.5, nsfPhase='reset',
+                 compute='cpu', inputRate=16000, indexRatio=0.75, gateDB=-60,
+                 gateHysteresisDB=6, gateHoldMs=200, warmup=10)
+        for i, block in enumerate(m['blocks']):
+            grid = (i+1)*10-16+np.arange(16)
+            block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64,
+                         gain=1, shiftedHz=(440*stages.control_curve(pattern, grid)).tolist())
+        (folder/'manifest.json').write_text(json.dumps(m))
+        return folder
+
+    def test_grid_rollover_and_overlap_validation(self):
+        grid = np.array([-1, 0, 22, 23, 45, 46])
+        np.testing.assert_array_equal(stages.control_curve('gap', grid), [0, 1, 1, 0, 0, 1])
+        np.testing.assert_array_equal(stages.control_curve('step', grid), [1.5, 1, 1, 1.5, 1.5, 1])
+        path = self.trace('glide')
+        m = stages.read_trace(path)[0]
+        m['blocks'][1]['shiftedHz'][0] = 0
+        (path/'manifest.json').write_text(json.dumps(m))
+        with self.assertRaises(ValueError):
+            stages.read_trace(path)
+        with self.assertRaises(ValueError):
+            stages.control_curve('unknown', grid)
+
+    def test_controls_are_qualified_and_order_matters(self):
+        paths = [self.trace(p) for p in ('constant', 'step', 'glide', 'gap')]
+        result = self.pt.compare(*paths)
+        self.assertGreater(result['synth']['switch']['cells'], 0)
+        self.assertEqual(result['oscillator']['gap']['detected'], 0)
+        self.assertGreater(result['oscillator']['gap']['cells'], 0)
+        with self.assertRaises(ValueError):
+            self.pt.compare(*paths[::-1])
+
+    def test_coverage_is_not_confused_with_pitch_errors(self):
+        ref = np.array([100, 100, 100, 100])
+        a = (ref, np.array([100, 0, 200, 200]))
+        b = (ref, np.array([100, 200, 0, 100]))
+        result = self.pt.tally(a, b, np.ones(4, bool))
+        self.assertEqual(result['pairs'], 2)
+        self.assertEqual(result['first'], dict(detected=3, errors=1))
+        self.assertEqual(result['second'], dict(detected=3, errors=0))
+
+
 if __name__ == '__main__':
     unittest.main()

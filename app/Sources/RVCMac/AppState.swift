@@ -314,6 +314,9 @@ final class AppState: ObservableObject {
                         }
                     }
                     engine.onError = { [weak engine] msg in Task { @MainActor in self.fail(msg, from: engine) } }
+                    engine.onWatchdog = { [weak app = self] message in
+                        Task { @MainActor in app?.appendLogStamped(message) }
+                    }
                     engine.onModelSwitched = { name, ms in
                         Task { @MainActor in self.appendLog(String(format: tr("Голос переключён на %@ за %.0f мс (с ожиданием границы блока)."), name, ms)) }
                     }

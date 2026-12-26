@@ -116,7 +116,7 @@ def compare(first, second, source, lag_ms, also=(), include_pre_sola=False):
     q = load("quality_gate")
     traces = [stages.read_trace(folder) for folder in (first, second, *also)]
     if any('controlHz' in trace[0] for trace in traces):
-        raise ValueError("use synth_control.py for fixed F0 traces")
+        raise ValueError("use synth_control.py for controlled F0 traces")
     a = traces[0]
     for key in ("seed", "pitch", "inputRate", "outputRate", "modelRate", "blockF", "skip",
                 "regionF", "fadeSamples", "indexRatio", "protect", "gateDB", "gateHysteresisDB",

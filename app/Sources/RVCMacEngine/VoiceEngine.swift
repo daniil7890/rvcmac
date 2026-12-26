@@ -48,6 +48,26 @@ package final class VoiceEngine {
     private var thread: Thread?
     private let session = WorkerSession()
     private let teardown = TeardownGate()
+    private let halMonitor = HALMonitor()
+    private let processedBlocks = AtomicInt(0)
+    private static let halLog = Logger(subsystem: "RVCMac", category: "HAL")
+
+    /// The timer can log a stalled synchronous HAL call even if main is blocked.
+    /// Localization and UI delivery are deferred to the main queue.
+    package var onWatchdog: ((String) -> Void)?
+    private func reporter() -> (HALWarning) -> Void {
+        let deliver = onWatchdog
+        return { stage in
+            Self.halLog.warning("Audio watchdog: \(String(describing: stage), privacy: .public)")
+            DispatchQueue.main.async { deliver?(stage.message) }
+        }
+    }
+
+    private func stopDevices() {
+        halMonitor.operation(.stop, notify: reporter())
+        io.stop()
+        halMonitor.cancel()
+    }
     package let releaser = ModelReleaser(label: "RVCMac.modelRelease")
     private let paramsLock = OSAllocatedUnfairLock(initialState: EngineParams())
     private let swapLock = OSAllocatedUnfairLock(uncheckedState: (ModelState, UInt64)?.none)
@@ -130,9 +150,10 @@ package final class VoiceEngine {
                           userInfo: [NSLocalizedDescriptionKey: tr("Предыдущая сессия ещё останавливается")])
         }
         stop()
-        try io.start(input: input, output: output)
+        halMonitor.operation(.start, notify: reporter())
         let pipeline: VoicePipeline
         do {
+            try io.start(input: input, output: output)
             if let p = prepared, p.outRate == io.outputRate, p.state.model === currentModel {
                 pipeline = p
             } else {
@@ -143,7 +164,7 @@ package final class VoiceEngine {
             // a mismatched warm-up pipeline must not deinit its models on main (B5)
             if let old, old !== pipeline { releaser.release(old) }
         } catch {
-            io.stop()
+            stopDevices()
             throw error
         }
         io.outputPrefill.value = pipeline.blockOut / 2
@@ -165,6 +186,8 @@ package final class VoiceEngine {
         t.qualityOfService = .userInteractive
         t.name = "RVCMac.inference"
         thread = t
+        processedBlocks.value = 0
+        halMonitor.observe(io, progress: processedBlocks, blockMs: pipeline.cfg.blockMs, notify: reporter())
         t.start()
     }
 
@@ -175,8 +198,9 @@ package final class VoiceEngine {
         session.end()
         thread = nil
         teardown.runAndWait {
+            halMonitor.cancel()
             joinWorker()
-            io.stop()
+            stopDevices()
         }
     }
 
@@ -187,8 +211,9 @@ package final class VoiceEngine {
         session.end()
         thread = nil
         teardown.run({
+            self.halMonitor.cancel()
             self.joinWorker()
-            self.io.stop()
+            self.stopDevices()
         }, onDone: onStopped)
     }
 
@@ -429,6 +454,7 @@ package final class VoiceEngine {
             let count = pipeline.outCount
             let written = pipeline.out.withUnsafeBufferPointer { io.outputRing.write($0.baseAddress!, count: count) }
             if written < count { outputOverflow.add(count - written) }
+            processedBlocks.add(1)
 
             // when was the block's last input sample captured?
             var captureNs = Double.nan

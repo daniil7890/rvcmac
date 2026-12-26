@@ -52,6 +52,8 @@ def measure(trace):
     m, _, samples = trace[:3]
     if 'controlHz' not in m:
         raise ValueError('expected --synth-f0-hz')
+    if m.get('controlPattern', 'constant') != 'constant':
+        raise ValueError('use pitch_transitions.py for changing F0')
     b, region = m['blockF'], m['regionF']
     hz = m['controlHz'] * 2**(m['pitch']/12)
     audio = resample_poly(samples, 16000, m['modelRate'], axis=1)

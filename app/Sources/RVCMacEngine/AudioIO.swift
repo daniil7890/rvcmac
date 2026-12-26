@@ -91,6 +91,8 @@ package final class AudioIO {
     private var outputID: AudioDeviceID = 0
     private var inputProc: AudioDeviceIOProcID?
     private var outputProc: AudioDeviceIOProcID?
+    private var inputRunning = false
+    private var outputRunning = false
     private static let maxFrames = 16384
     private let scratchIn = UnsafeMutablePointer<Float>.allocate(capacity: AudioIO.maxFrames)
     private let scratchOut = UnsafeMutablePointer<Float>.allocate(capacity: AudioIO.maxFrames)
@@ -300,8 +302,10 @@ package final class AudioIO {
 
         st = AudioDeviceStart(input, inputProc)
         guard st == noErr else { throw AudioIOError.coreAudio("Start input device", st) }
+        inputRunning = true
         st = AudioDeviceStart(output, outputProc)
         guard st == noErr else { throw AudioIOError.coreAudio("Start output device", st) }
+        outputRunning = true
     }
 
     /// Stops and destroys both IOProcs and removes the device listeners.
@@ -311,12 +315,14 @@ package final class AudioIO {
     package func stop() {
         removeListeners()
         if let p = inputProc {
-            AudioDeviceStop(inputID, p)
+            if inputRunning { AudioDeviceStop(inputID, p) }
+            inputRunning = false
             AudioDeviceDestroyIOProcID(inputID, p)
             inputProc = nil
         }
         if let p = outputProc {
-            AudioDeviceStop(outputID, p)
+            if outputRunning { AudioDeviceStop(outputID, p) }
+            outputRunning = false
             AudioDeviceDestroyIOProcID(outputID, p)
             outputProc = nil
         }

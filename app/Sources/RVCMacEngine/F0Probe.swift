@@ -18,6 +18,33 @@ package final class F0Probe {
     package let swiftF0HoldThreshold: Float?
     package let carryNSFPhase: Bool
     package let controlHz: Float?
+    package let pattern: Pattern
+    private var windowEnd = 0
+
+    package enum Pattern: String {
+        case constant, step, glide, gap
+
+        // Two 230 ms plateaus. Offset relative to the most recent switch.
+        // A 46-frame period sweeps across the 10-frame block grid.
+        func multiplier(at frame: Int) -> Float {
+            let t = (frame % 46 + 46) % 46
+            let high = t >= 23
+            switch self {
+            case .constant: return 1
+            case .gap: return high ? 0 : 1
+            case .step: return high ? 1.5 : 1
+            case .glide:
+                let distance = min(t % 23, 22 - t % 23)
+                let weight = min(1, 0.5 + (Float(distance) + 0.5) / 8)
+                return powf(1.5, high ? weight : 1 - weight)
+            }
+        }
+    }
+
+    func resetTrace() {
+        phase = []
+        windowEnd = 0
+    }
 
     package static func validControlHz(_ value: Double, pitch: Int) -> Float? {
         guard (-24...24).contains(pitch), (65...520).contains(value),
@@ -28,7 +55,8 @@ package final class F0Probe {
     /// The feature builder has already consumed the original voicing mask.
     func applyControl(to shifted: inout [Float], ratio: Float) {
         guard let hz = controlHz else { return }
-        for i in shifted.indices { shifted[i] = hz * ratio }
+        let start = windowEnd - shifted.count
+        for i in shifted.indices { shifted[i] = hz * ratio * pattern.multiplier(at: start + i) }
     }
 
     package static func validThreshold(_ value: Double) -> Float? {
@@ -37,7 +65,9 @@ package final class F0Probe {
     }
 
     package init(swiftF0Center16: Int? = nil, swiftF0Threshold: Float? = nil,
-                 swiftF0HoldThreshold: Float? = nil, carryNSFPhase: Bool = false, controlHz: Float? = nil) {
+                 swiftF0HoldThreshold: Float? = nil, carryNSFPhase: Bool = false, controlHz: Float? = nil,
+                 pattern: Pattern = .constant) {
+        self.pattern = pattern
         self.controlHz = controlHz
         self.swiftF0HoldThreshold = swiftF0HoldThreshold
         self.carryNSFPhase = carryNSFPhase
@@ -46,6 +76,7 @@ package final class F0Probe {
     }
 
     func begin(frames: Int, advance: Int = 0) {
+        windowEnd += advance
         confidence = [Float](repeating: 0, count: frames)
         // The next overlapping segment begins B frames into the previous
         // segment, before its crossfade and search tail.

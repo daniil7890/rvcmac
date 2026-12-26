@@ -485,6 +485,16 @@ public enum Loc {
             "Press a shortcut…",
         "не задано":
             "not set",
+        "Запуск аудио длится более 3 с":
+            "Audio startup has taken more than 3 s",
+        "Остановка Core Audio длится более 3 с":
+            "Core Audio shutdown has taken more than 3 s",
+        "Нет новых вызовов аудиовхода":
+            "No new audio input callbacks",
+        "Нет новых вызовов аудиовыхода":
+            "No new audio output callbacks",
+        "Вход активен, обработка блоков не продвигается":
+            "Input is active but block processing has stalled",
         "Поток обработки не завершился за 3 с":
             "The processing thread did not finish within 3 s",
         "Предыдущая сессия ещё останавливается":

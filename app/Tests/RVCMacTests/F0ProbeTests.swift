@@ -25,6 +25,38 @@ final class F0ProbeTests: XCTestCase {
         XCTAssertEqual(controlled.decodedHz, [0, 110, 125, 0, 200])
     }
 
+    func testTransitionPatternsShareAnAbsoluteGridAcrossOverlappingWindows() {
+        for mode: F0Probe.Pattern in [.step, .glide, .gap] {
+            let probe = F0Probe(controlHz: 220, pattern: mode)
+            func window() -> [Float] {
+                var out = [Float](repeating: 0, count: 66)
+                probe.begin(frames: 66, advance: 10)
+                probe.applyControl(to: &out, ratio: 2)
+                return out
+            }
+            let first = window(), second = window()
+            XCTAssertEqual(Array(first.dropFirst(10)), Array(second.dropLast(10)))
+            probe.resetTrace()
+            XCTAssertEqual(window(), first)
+        }
+    }
+
+    func testStepGlideAndGapLimits() {
+        let step = F0Probe.Pattern.step, glide = F0Probe.Pattern.glide, gap = F0Probe.Pattern.gap
+        XCTAssertEqual(step.multiplier(at: -1), 1.5)
+        XCTAssertEqual(step.multiplier(at: 0), 1)
+        XCTAssertEqual(step.multiplier(at: 22), 1)
+        XCTAssertEqual(step.multiplier(at: 23), 1.5)
+        XCTAssertEqual(gap.multiplier(at: 23), 0)
+        XCTAssertEqual(gap.multiplier(at: 46), 1)
+        XCTAssertEqual(glide.multiplier(at: 18), 1)
+        XCTAssertEqual(glide.multiplier(at: 27), 1.5)
+        for t in 19...26 {
+            XCTAssertLessThan(glide.multiplier(at: t-1), glide.multiplier(at: t))
+            XCTAssertEqual(glide.multiplier(at: t), glide.multiplier(at: t+46))
+        }
+    }
+
     func testPreShiftAndPreGateValuesSurviveBufferReuse() {
         let probe = F0Probe()
         probe.begin(frames: 2)

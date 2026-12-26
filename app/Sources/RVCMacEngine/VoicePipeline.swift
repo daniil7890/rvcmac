@@ -168,7 +168,7 @@ package final class VoicePipeline {
     package func resetForHarness(seed: UInt64) {
         reset()
         for i in 0..<f0.count { f0[i] = 0 }
-        f0Probe?.phase = []
+        f0Probe?.resetTrace()
         rng = Gaussian(seed: seed)
         lastOffset = 0
         switched = false

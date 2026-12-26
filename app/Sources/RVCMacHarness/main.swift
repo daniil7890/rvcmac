@@ -9,7 +9,8 @@ import RVCMacEngine
 // See docs/AUDIT_030.md, section 11.
 
 let usage = """
-usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block MS --extra MS --crossfade MS [options]
+usage: rvcmac-harness --check-audio-devices   read-only HAL format check, no capture or playback
+       rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block MS --extra MS --crossfade MS [options]
 
   --compute ane-gpu|ane|gpu|cpu   compute units (default ane-gpu)
   --pitch N                       semitones (default 0)
@@ -673,6 +674,26 @@ func runHarness(_ o: Options) throws {
     print("block_total p50 \(fmt(d.p50)) p95 \(fmt(d.p95)) p99 \(fmt(d.p99)) max \(fmt(d.max)) ms")
     print("rss \(fmt(memory.rssStartMB)) -> \(fmt(memory.rssEndMB)) MB, slope \(String(format: "%.3f", memory.rssSlopeMBPerBlock)) MB/block")
     print("wrote \(outDir.path)")
+}
+
+if Array(CommandLine.arguments.dropFirst()) == ["--check-audio-devices"] {
+    var checked = 0, rejected = 0
+    for device in AudioDevices.all() {
+        for input in [true, false] where (input ? device.inputChannels : device.outputChannels) > 0 {
+            let kind = AudioDevices.isVirtual(device.id) ? "virtual" : "nonvirtual"
+            let side = input ? "input" : "output"
+            checked += 1
+            do {
+                let info = try AudioDevices.check(device.id, input: input)
+                print(kind, side, info.rate, "Hz", info.frames, "frames", "Float32")
+            } catch {
+                rejected += 1
+                print(kind, side, error.localizedDescription)
+            }
+        }
+    }
+    print("checked", checked, "rejected", rejected)
+    exit(checked > 0 && rejected == 0 ? 0 : 1)
 }
 
 // The live worker is a dedicated Thread with this QoS and no autorelease pool of its own; match it.

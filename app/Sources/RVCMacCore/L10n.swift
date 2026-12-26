@@ -485,6 +485,12 @@ public enum Loc {
             "Press a shortcut…",
         "не задано":
             "not set",
+        "Остановка аудио…":
+            "Stopping audio…",
+        "Ошибка остановки аудио":
+            "Audio shutdown error",
+        "Не удалось освободить аудиоустройство":
+            "Could not release the audio device",
         "Запуск аудио длится более 3 с":
             "Audio startup has taken more than 3 s",
         "Остановка Core Audio длится более 3 с":

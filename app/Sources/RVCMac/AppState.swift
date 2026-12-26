@@ -144,6 +144,7 @@ final class AppState: ObservableObject {
     private let benchCancel = AtomicInt(0)
 
     private var engine: VoiceEngine?
+    private var pendingAudioCleanup: AudioIO?
     /// The teardown of the last stopped engine: the worker join and the device stop run off main
     /// (C4), and the session report is built when they are done. A start waits for it.
     private var teardown: Task<Void, Never>?
@@ -279,6 +280,30 @@ final class AppState: ObservableObject {
             // a teardown in flight still holds the device and the old worker: wait for it off main, so
             // a slow one neither freezes the UI nor overlaps this start (C2/C4)
             await pending?.value
+            if let previous = await MainActor.run(body: { self.pendingAudioCleanup }) {
+                // A failed destroy keeps the old callbacks gated. Retry off main
+                // before creating any new registrations, even for a new engine.
+                previous.stop()
+                let released = await MainActor.run {
+                    if !previous.pendingRemoval { self.pendingAudioCleanup = nil }
+                    guard !previous.pendingRemoval, self.session.isCurrent(token) else {
+                        if self.session.isCurrent(token) {
+                            self.lastError = previous.shutdownIssues.last
+                            self.status = tr("Не удалось освободить аудиоустройство")
+                            self.appendLog(self.status)
+                        }
+                        self.finishStart(token, started: nil)
+                        return false
+                    }
+                    return true
+                }
+                guard released else { return }
+            }
+            guard await MainActor.run(body: {
+                if self.session.isCurrent(token) { return true }
+                self.finishStart(token, started: nil)
+                return false
+            }) else { return }
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard granted else {
                 await MainActor.run {
@@ -295,10 +320,19 @@ final class AppState: ObservableObject {
                 let loaded = try LoadedVoice(voice: voice, config: cfg, units: units)
                 let engine = VoiceEngine(model: loaded)
                 // AppState outlives the engine, so releases from the engine's deinit are logged too
-                engine.releaser.log = { [weak self] s in Task { @MainActor in self?.appendLogStamped(s) } }
+                engine.releaser.log = { [weak app = self] s in Task { @MainActor in app?.appendLogStamped(s) } }
                 let loadTime = Date().timeIntervalSince(t0)
-                await MainActor.run { if self.session.isCurrent(token) { self.status = tr("Прогрев моделей…") } }
-                let warmMs = try engine.prepare(outputRate: AudioDevices.sampleRate(output.id))
+                guard await MainActor.run(body: {
+                    guard self.session.isCurrent(token) else {
+                        self.finishStart(token, started: nil)
+                        return false
+                    }
+                    self.status = tr("Прогрев моделей…")
+                    return true
+                }) else { return }
+                _ = try AudioDevices.check(input.id, input: true, expectedUID: input.uid)
+                let outInfo = try AudioDevices.check(output.id, input: false, expectedUID: output.uid)
+                let warmMs = try engine.prepare(outputRate: outInfo.rate)
                 await MainActor.run {
                     guard self.session.isCurrent(token) else {
                         // Stop was pressed while the models were loading: this engine must never go live
@@ -320,16 +354,24 @@ final class AppState: ObservableObject {
                     engine.onModelSwitched = { name, ms in
                         Task { @MainActor in self.appendLog(String(format: tr("Голос переключён на %@ за %.0f мс (с ожиданием границы блока)."), name, ms)) }
                     }
-                    engine.io.onDeviceEvent = { [weak engine] ev in Task { @MainActor in self.deviceEvent(ev, from: engine) } }
+                    engine.io.onDeviceEvent = { [weak engine, weak app = self] ev in
+                        Task { @MainActor in app?.deviceEvent(ev, from: engine) }
+                    }
                     self.engine = engine
                     self.lastUnderrunEvents = 0
                     self.lastTrimEvents = 0
                     self.pushParams()
                     self.pushMute()
-                    self.applyDevInputBuffer(input.id)
-                    self.applyDevOutputBuffer(output.id)
                     do {
-                        try engine.start(input: input.id, output: output.id)
+                        // A numeric HAL ID can now belong to a different device after warm-up.
+                        guard self.inputUID == input.uid, self.outputUID == output.uid,
+                              AudioDevices.device(for: input.id)?.uid == input.uid,
+                              AudioDevices.device(for: output.id)?.uid == output.uid else {
+                            throw AudioIOError.coreAudio("Selected device unavailable", kAudioHardwareBadDeviceError)
+                        }
+                        self.applyDevInputBuffer(input.id)
+                        self.applyDevOutputBuffer(output.id)
+                        try engine.start(input: input.id, output: output.id, inputUID: input.uid, outputUID: output.uid)
                         started = EngineSession.Devices(inputUID: input.uid, outputUID: output.uid,
                                                         inputRate: engine.io.inputRate, outputRate: engine.io.outputRate)
                         self.running = true
@@ -345,6 +387,8 @@ final class AppState: ObservableObject {
                                               loadTime, computeName, warmMs, engine.io.inputLatencyMs, engine.io.outputLatencyMs))
                     } catch {
                         self.engine = nil
+                        if engine.io.pendingRemoval { self.pendingAudioCleanup = engine.io }
+                        for issue in engine.io.shutdownIssues { self.appendLog(issue) }
                         self.status = tr("Ошибка запуска аудио")
                         self.lastError = error.localizedDescription
                         self.appendLog(trf("Аудио: %@", "\(error.localizedDescription)"))
@@ -354,9 +398,11 @@ final class AppState: ObservableObject {
             } catch {
                 await MainActor.run {
                     if self.session.isCurrent(token) {
-                        self.status = tr("Ошибка загрузки модели")
+                        let audioError = error is AudioIOError
+                        self.status = audioError ? tr("Ошибка запуска аудио") : tr("Ошибка загрузки модели")
                         self.lastError = error.localizedDescription
-                        self.appendLog(trf("Модель: %@", "\(error.localizedDescription)"))
+                        self.appendLog(audioError ? trf("Аудио: %@", error.localizedDescription)
+                                                  : trf("Модель: %@", error.localizedDescription))
                     }
                     self.finishStart(token, started: nil)
                 }
@@ -384,6 +430,7 @@ final class AppState: ObservableObject {
     func stop() {
         session.cancel()   // a start still loading must not go live after this
         if let engine {
+            engine.io.closeGate()
             // take the device figures before stopping: the report must not depend on
             // io.stop() preserving them (B4)
             let device = (engine.io.inputRate, engine.io.outputRate, engine.io.inputLatencyMs, engine.io.outputLatencyMs,
@@ -396,6 +443,16 @@ final class AppState: ObservableObject {
                     engine.stop { c.resume() }
                 }
                 guard let self else { return }
+                if engine.io.pendingRemoval { self.pendingAudioCleanup = engine.io }
+                for issue in engine.io.shutdownIssues { self.appendLog(issue) }
+                if !self.session.isStarting {
+                    if let issue = engine.io.shutdownIssues.last {
+                        self.lastError = issue
+                        self.status = tr("Ошибка остановки аудио")
+                    } else if self.status == tr("Остановка аудио…") {
+                        self.status = tr("Остановлено")
+                    }
+                }
                 self.lastSession = self.makeLiveReport(engine, device: device)
                 if let r = self.lastSession?.report { self.appendLog(self.summaryLine(r)) }
                 self.teardown = nil
@@ -404,7 +461,7 @@ final class AppState: ObservableObject {
         engine = nil
         running = false
         pttHeld = false
-        status = tr("Остановлено")
+        status = teardown == nil ? tr("Остановлено") : tr("Остановка аудио…")
     }
 
     /// Quit once the teardown is done: the device is released and the session summary reaches the
@@ -462,11 +519,11 @@ final class AppState: ObservableObject {
     }
 
     private func deviceEvent(_ ev: DeviceEvent, from source: VoiceEngine?) {
+        guard EngineSession.isCurrent(source, engine: engine) else { return }   // a late event from a stopped engine
         if session.isStarting {
             session.noteDeviceChange()
             return
         }
-        guard EngineSession.isCurrent(source, engine: engine) else { return }   // a late event from a stopped engine
         switch ev {
         case let .disconnected(name):
             fail(trf("Устройство «%@» отключилось. Обработка остановлена.", "\(name)"), from: source)

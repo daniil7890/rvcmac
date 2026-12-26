@@ -142,7 +142,8 @@ package final class VoiceEngine {
         return HostTime.ms(from: t0, to: HostTime.now())
     }
 
-    package func start(input: AudioDeviceID, output: AudioDeviceID) throws {
+    package func start(input: AudioDeviceID, output: AudioDeviceID,
+                       inputUID: String? = nil, outputUID: String? = nil) throws {
         // io.start() resets the rings a worker of a teardown still in flight may write into (C2),
         // and waiting for that teardown here would block the caller for as long as it runs (C4)
         guard !teardown.isBusy else {
@@ -151,9 +152,15 @@ package final class VoiceEngine {
         }
         stop()
         halMonitor.operation(.start, notify: reporter())
+        do {
+            try io.start(input: input, output: output, inputUID: inputUID, outputUID: outputUID)
+        } catch {
+            // AudioIO rolled back any registrations it acquired.
+            halMonitor.cancel()
+            throw error
+        }
         let pipeline: VoicePipeline
         do {
-            try io.start(input: input, output: output)
             if let p = prepared, p.outRate == io.outputRate, p.state.model === currentModel {
                 pipeline = p
             } else {
@@ -195,6 +202,7 @@ package final class VoiceEngine {
     /// and start()'s defensive call use this; the UI must not — a hung inference or a dead device
     /// blocks it for seconds or forever (C4). See `stop(onStopped:)`.
     package func stop() {
+        io.closeGate()
         session.end()
         thread = nil
         teardown.runAndWait {
@@ -208,6 +216,7 @@ package final class VoiceEngine {
     /// once the worker has exited and the device is stopped, so a report built there sees every
     /// block. A slow exit is now reported to a UI that is free to receive it (C4/NOTE-1).
     package func stop(onStopped: @escaping () -> Void) {
+        io.closeGate()
         session.end()
         thread = nil
         teardown.run({
@@ -352,7 +361,8 @@ package final class VoiceEngine {
         func resolvePending() {
             // read the clock BEFORE the trim counter: a trim landing between the two reads
             // would leave a post-trim anchor for pre-trim pending entries (telemetry race)
-            let clock = io.outputClock.read()
+            guard let playback = io.outputClock.playback() else { return }
+            let clock = playback.anchor
             let trims = io.trimEvents.value
             let a: (position: UInt64, hostTime: UInt64)
             switch PendingResolve.decide(clock: clock, trims: trims, lastTrims: lastTrimEvents) {
@@ -370,8 +380,13 @@ package final class VoiceEngine {
             guard !pending.isEmpty else { return }
             let anchorNs = HostTime.ns(a.hostTime)
             latencyUpdates.removeAll(keepingCapacity: true)
+            var expired = 0
             for e in pending {
-                guard a.position >= e.w0 else { break }
+                guard e.w0 < playback.end else { break }
+                if e.w0 < playback.runStart {
+                    expired += 1
+                    continue
+                }
                 let playNs = LatencyMath.hostNs(of: Double(e.w0), anchorPosition: Double(a.position), anchorNs: anchorNs, rate: outRate)
                 let pipelineMs = (playNs - e.captureNs) / 1e6
                 let e2e = pipelineMs + e.algorithmicMs + deviceMs
@@ -379,8 +394,9 @@ package final class VoiceEngine {
                 recentPipeline.add(pipelineMs)
                 recentE2E.add(e2e)
             }
+            if expired > 0 { unresolvedLatency.add(expired) }
+            pending.removeFirst(expired + latencyUpdates.count)
             if !latencyUpdates.isEmpty {
-                pending.removeFirst(latencyUpdates.count)
                 // one acquisition per batch instead of one per row (B4); on contention
                 // the whole batch is dropped (all-or-nothing) and counted
                 let updates = latencyUpdates
@@ -391,11 +407,6 @@ package final class VoiceEngine {
                     // the batch left pending but the rows stay NaN: count them as unresolved
                     unresolvedLatency.add(latencyUpdates.count)
                 }
-            }
-            if pending.count > 64 {
-                let drop = pending.count - 64
-                unresolvedLatency.add(drop)
-                pending.removeFirst(drop)
             }
         }
 
@@ -475,6 +486,11 @@ package final class VoiceEngine {
             }
             if let id {
                 if captureNs.isFinite && written == count {
+                    // Enforce the bound even if no callback ever publishes a clock.
+                    if pending.count == 64 {
+                        pending.removeFirst()
+                        unresolvedLatency.add(1)
+                    }
                     pending.append(Pending(w0: w0, captureNs: captureNs, algorithmicMs: algorithmic, id: id))
                 } else {
                     // the row exists but will never enter pending: no clock yet, or a partial write

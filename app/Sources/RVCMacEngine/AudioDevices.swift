@@ -101,6 +101,13 @@ package enum AudioDevices {
         return total
     }
 
+    /// Uses the same preflight as live startup. Never creates or starts an IOProc.
+    package static func check(_ id: AudioDeviceID, input: Bool, expectedUID: String? = nil) throws -> (rate: Double, frames: Int) {
+        let device = try HALDriver.system.inspect(id, input)
+        try device.verify(expectedUID)
+        return (device.rate, device.buffer)
+    }
+
     package static func sampleRate(_ id: AudioObjectID) -> Double {
         var addr = address(kAudioDevicePropertyNominalSampleRate)
         var rate: Float64 = 0

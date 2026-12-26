@@ -38,6 +38,14 @@ package final class HostClock {
         var p: UInt64 = 0, h: UInt64 = 0, n: UInt64 = 0
         return rvc_clock_read(ptr, &p, &h, &n) == 1 ? (p, h, n) : nil
     }
+    fileprivate func publishPlayback(position: UInt64, hostTime: UInt64, runStart: UInt64, end: UInt64) {
+        rvc_clock_publish_range(ptr, position, hostTime, runStart, end)
+    }
+    func playback() -> (anchor: (position: UInt64, hostTime: UInt64, publishes: UInt64), runStart: UInt64, end: UInt64)? {
+        var p: UInt64 = 0, h: UInt64 = 0, n: UInt64 = 0, first: UInt64 = 0, end: UInt64 = 0
+        guard rvc_clock_read_range(ptr, &p, &h, &n, &first, &end) == 1, first <= p, p < end else { return nil }
+        return ((p, h, n), first, end)
+    }
     package func reset() { rvc_clock_reset(ptr) }
 }
 
@@ -77,6 +85,8 @@ package enum DeviceEvent {
 
 /// State only the output callback touches (mute ramp, underrun/resume ramps, trim splice).
 private final class OutputCallbackState {
+    var runStart: UInt64 = 0
+    var nextSampleTime: Double?
     var gain: Float = 1
     var resumeLeft = 0    // A2: ramp-up samples still to play after (re)prefill
     var spliceLeft = 0    // A3: trim crossfade samples still to play
@@ -89,14 +99,17 @@ private final class OutputCallbackState {
 package final class AudioIO {
     private var inputID: AudioDeviceID = 0
     private var outputID: AudioDeviceID = 0
-    private var inputProc: AudioDeviceIOProcID?
-    private var outputProc: AudioDeviceIOProcID?
-    private var inputRunning = false
-    private var outputRunning = false
+    private let driver: HALDriver
+    private var inputProc: HALDriver.Registration?
+    private var outputProc: HALDriver.Registration?
+    private var accepting = AtomicInt()
     private static let maxFrames = 16384
-    private let scratchIn = UnsafeMutablePointer<Float>.allocate(capacity: AudioIO.maxFrames)
-    private let scratchOut = UnsafeMutablePointer<Float>.allocate(capacity: AudioIO.maxFrames)
-    private var spliceBuf: UnsafeMutablePointer<Float>?   // A3: discarded-head scratch, sized in start()
+    package private(set) var shutdownIssues: [String] = []
+    package var pendingRemoval: Bool { inputProc != nil || outputProc != nil }
+
+    package convenience init() { self.init(driver: .system) }
+    init(driver: HALDriver) { self.driver = driver }
+
     private var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
     /// Captured samples at the input device rate (channel 1).
@@ -139,24 +152,34 @@ package final class AudioIO {
     /// Called on the main queue.
     package var onDeviceEvent: ((DeviceEvent) -> Void)?
 
-    deinit {
-        stop()
-        scratchIn.deallocate()
-        scratchOut.deallocate()
-        spliceBuf?.deallocate()
-    }
+    deinit { stop() }
 
-    package func start(input: AudioDeviceID, output: AudioDeviceID) throws {
-        stop()
+    /// Retire this generation before waiting for a worker or a synchronous HAL call.
+    package func closeGate() { accepting.value = 0 }
+
+    package func start(input: AudioDeviceID, output: AudioDeviceID,
+                       inputUID: String? = nil, outputUID: String? = nil) throws {
+        if pendingRemoval { stop() }
+        guard !pendingRemoval else {
+            throw AudioIOError.coreAudio("Previous IOProc still registered", kAudioHardwareIllegalOperationError)
+        }
+        shutdownIssues.removeAll()
         inputID = input
         outputID = output
-        inputRate = AudioDevices.sampleRate(input)
-        outputRate = AudioDevices.sampleRate(output)
-        guard inputRate > 0, outputRate > 0 else { throw AudioIOError.coreAudio("Read nominal sample rate", -1) }
-        inputLatencyMs = Double(AudioDevices.latencyFrames(input, input: true)) / inputRate * 1000
-        outputLatencyMs = Double(AudioDevices.latencyFrames(output, input: false)) / outputRate * 1000
-        inputBufferFrames = AudioDevices.bufferFrameSize(input)
-        outputBufferFrames = AudioDevices.bufferFrameSize(output)
+        let inInfo = try driver.inspect(input, true)
+        let outInfo = try driver.inspect(output, false)
+        try inInfo.verify(inputUID)
+        try outInfo.verify(outputUID)
+        inputRate = inInfo.rate
+        outputRate = outInfo.rate
+        inputLatencyMs = Double(inInfo.latency) / inputRate * 1000
+        outputLatencyMs = Double(outInfo.latency) / outputRate * 1000
+        inputBufferFrames = inInfo.buffer
+        outputBufferFrames = outInfo.buffer
+        let gate = AtomicInt()
+        accepting = gate
+        var committed = false
+        defer { if !committed { stop() } }
 
         inputRing.reset()
         outputRing.reset()
@@ -170,9 +193,12 @@ package final class AudioIO {
         for c in [underrunEvents, underrunFrames, trimFrames, trimEvents, overloads, truncatedCallbacks] { c.value = 0 }
 
         // Captured as plain references: no `self` lookups (weak or strong) inside the callbacks.
-        let inRing = inputRing, inClock = inputClock, sIn = scratchIn, truncated = truncatedCallbacks
+        let inRing = inputRing, inClock = inputClock, truncated = truncatedCallbacks
         let maxFrames = AudioIO.maxFrames
-        var st = AudioDeviceCreateIOProcIDWithBlock(&inputProc, input, nil) { _, inInputData, inInputTime, _, _ in
+        let scratchIn = HALScratch(maxFrames)
+        inputProc = try driver.register(input, true) { _, inInputData, inInputTime, _, _ in
+            guard gate.value != 0 else { return }
+            let sIn = scratchIn.data
             let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
             guard let first = list.first, let data = first.mData else { return }
             let ch = max(Int(first.mNumberChannels), 1)
@@ -189,9 +215,9 @@ package final class AudioIO {
                 inRing.write(sIn, count: frames)
             }
         }
-        guard st == noErr else { throw AudioIOError.coreAudio("Create input IOProc", st) }
 
-        let outRing = outputRing, outClock = outputClock, sOut = scratchOut
+        let outRing = outputRing, outClock = outputClock
+        let scratchOut = HALScratch(maxFrames)
         let heartbeat = callbackClock
         let started = outputStarted, prefill = outputPrefill, maxFill = outputMaxFill, mute = muted
         let uEvents = underrunEvents, uFrames = underrunFrames, tFrames = trimFrames, tEvents = trimEvents
@@ -200,13 +226,18 @@ package final class AudioIO {
         // never inside the callback
         let rampLen = max(1, Int(0.005 * outputRate))
         let (fadeIn, fadeOut) = Fade.curves(rampLen)
-        spliceBuf?.deallocate()
-        let splice = UnsafeMutablePointer<Float>.allocate(capacity: rampLen)
-        spliceBuf = splice
+        let spliceBuffer = HALScratch(rampLen)
         // ~5 ms one-pole ramp so mute / push-to-talk never clicks
         let rampCoef = Float(1 - exp(-1 / (0.005 * outputRate)))
-        st = AudioDeviceCreateIOProcIDWithBlock(&outputProc, output, nil) { _, _, _, outOutputData, inOutputTime in
+        outputProc = try driver.register(output, false) { _, _, _, outOutputData, inOutputTime in
             let list = UnsafeMutableAudioBufferListPointer(outOutputData)
+            guard gate.value != 0 else {
+                for buffer in list {
+                    if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+                }
+                return
+            }
+            let sOut = scratchOut.data, splice = spliceBuffer.data
             guard let first = list.first else { return }
             let ch0 = max(Int(first.mNumberChannels), 1)
             var frames = Int(first.mDataByteSize) / (4 * ch0)
@@ -215,6 +246,7 @@ package final class AudioIO {
             let host = ts.mFlags.contains(.hostTimeValid) ? ts.mHostTime : rvc_host_now()
             var got = 0
             var justPrefilled = false
+            var trimmed = false
             if started.value == 0 && outRing.available >= prefill.value {
                 started.value = 1
                 cbState.resumeLeft = rampLen   // A2: ramp up after (re)prefill
@@ -235,11 +267,23 @@ package final class AudioIO {
                     for j in 0..<(rampLen - keep) { splice[j] = firstOld }
                     tFrames.add(outRing.skip(drop - keep) + keep)
                     tEvents.add(1)
+                    trimmed = true
                     // the ramp-up from silence is already continuous; no splice on top of it
                     cbState.spliceLeft = justPrefilled ? 0 : rampLen
                 }
-                outClock.publish(position: outRing.readPosition, hostTime: host)
+                let firstRead = outRing.readPosition
                 got = outRing.read(into: sOut, count: frames)
+                if got > 0 {
+                    // A silent suffix, trim or a jump in the device timeline breaks
+                    // interpolation. Never publish the next position on an empty read.
+                    let timed = ts.mFlags.contains(.sampleTimeValid) && ts.mFlags.contains(.hostTimeValid)
+                    if justPrefilled || trimmed || !timed || cbState.nextSampleTime != ts.mSampleTime {
+                        cbState.runStart = firstRead
+                    }
+                    cbState.nextSampleTime = timed ? ts.mSampleTime + Double(got) : nil
+                    outClock.publishPlayback(position: firstRead, hostTime: host,
+                                             runStart: cbState.runStart, end: firstRead + UInt64(got))
+                }
                 if got < frames {
                     uEvents.add(1)
                     uFrames.add(frames - got)
@@ -296,16 +340,26 @@ package final class AudioIO {
                 }
             }
         }
-        guard st == noErr else { throw AudioIOError.coreAudio("Create output IOProc", st) }
-
-        installListeners()
-
-        st = AudioDeviceStart(input, inputProc)
-        guard st == noErr else { throw AudioIOError.coreAudio("Start input device", st) }
-        inputRunning = true
-        st = AudioDeviceStart(output, outputProc)
-        guard st == noErr else { throw AudioIOError.coreAudio("Start output device", st) }
-        outputRunning = true
+        try driver.listen(self)
+        // The route may have changed between the first read and listener installation.
+        let currentInput = try driver.inspect(input, true)
+        let currentOutput = try driver.inspect(output, false)
+        try currentInput.verify(inInfo.uid)
+        try currentOutput.verify(outInfo.uid)
+        guard currentInput.rate == inputRate, currentOutput.rate == outputRate else {
+            throw AudioIOError.coreAudio("Sample rate changed during setup", kAudioHardwareIllegalOperationError)
+        }
+        guard let inputRegistration = inputProc, let outputRegistration = outputProc else {
+            throw AudioIOError.coreAudio("Missing IOProc", kAudioHardwareIllegalOperationError)
+        }
+        let inputStatus = inputRegistration.start()
+        guard inputStatus == noErr else { throw AudioIOError.coreAudio("Start input device", inputStatus) }
+        inputProc?.running = true
+        let outputStatus = outputRegistration.start()
+        guard outputStatus == noErr else { throw AudioIOError.coreAudio("Start output device", outputStatus) }
+        outputProc?.running = true
+        committed = true
+        gate.value = 1
     }
 
     /// Stops and destroys both IOProcs and removes the device listeners.
@@ -313,52 +367,73 @@ package final class AudioIO {
     /// buffer frame sizes and all counters — are deliberately kept; the live report is built
     /// after engine.stop() and still reads them. Only start() refreshes them.
     package func stop() {
-        removeListeners()
-        if let p = inputProc {
-            if inputRunning { AudioDeviceStop(inputID, p) }
-            inputRunning = false
-            AudioDeviceDestroyIOProcID(inputID, p)
-            inputProc = nil
+        closeGate()
+        if pendingRemoval || !listeners.isEmpty { shutdownIssues.removeAll(keepingCapacity: true) }
+        func record(_ operation: String, _ status: OSStatus) {
+            if status != noErr {
+                shutdownIssues.append(AudioIOError.coreAudio(operation, status).localizedDescription)
+            }
         }
-        if let p = outputProc {
-            if outputRunning { AudioDeviceStop(outputID, p) }
-            outputRunning = false
-            AudioDeviceDestroyIOProcID(outputID, p)
-            outputProc = nil
+        if let proc = outputProc, proc.running {
+            let status = proc.stop()
+            record("Stop output", status)
+            if status == noErr { outputProc?.running = false }
+        }
+        if let proc = inputProc, proc.running {
+            let status = proc.stop()
+            record("Stop input", status)
+            if status == noErr { inputProc?.running = false }
+        }
+        removeListeners()
+        if let proc = outputProc {
+            let status = proc.destroy()
+            record("Destroy output", status)
+            if status == noErr { outputProc = nil }
+        }
+        if let proc = inputProc {
+            let status = proc.destroy()
+            record("Destroy input", status)
+            if status == noErr { inputProc = nil }
         }
     }
 
     // MARK: device listeners (main queue, never on the audio thread)
 
-    private func installListeners() {
+    func installListeners() throws {
         let inName = AudioDevices.device(for: inputID)?.name ?? tr("вход")
         let outName = AudioDevices.device(for: outputID)?.name ?? tr("выход")
         var seen = Set<AudioDeviceID>()
         for (id, name, rate) in [(inputID, inName, inputRate), (outputID, outName, outputRate)] where seen.insert(id).inserted {
-            listen(id, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
+            try listen(id, kAudioDevicePropertyDeviceIsAlive) { [weak self] in
                 if !AudioDevices.isAlive(id) { self?.onDeviceEvent?(.disconnected(name)) }
             }
-            listen(id, kAudioDevicePropertyNominalSampleRate) { [weak self] in
+            try listen(id, kAudioDevicePropertyNominalSampleRate) { [weak self] in
                 let now = AudioDevices.sampleRate(id)
                 if now > 0 && now != rate { self?.onDeviceEvent?(.sampleRateChanged(name)) }
             }
-            listen(id, kAudioDeviceProcessorOverload) { [weak self] in self?.overloads.add(1) }
+            try? listen(id, kAudioDeviceProcessorOverload) { [weak self] in self?.overloads.add(1) }
         }
     }
 
-    private func listen(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, _ handler: @escaping () -> Void) {
+    private func listen(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, _ handler: @escaping () -> Void) throws {
         var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
-        let block: AudioObjectPropertyListenerBlock = { _, _ in handler() }
-        if AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main, block) == noErr {
-            listeners.append((id, addr, block))
+        let gate = accepting
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            if gate.value != 0 { handler() }
         }
+        let status = AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main, block)
+        guard status == noErr else { throw AudioIOError.coreAudio("Install device listener", status) }
+        listeners.append((id, addr, block))
     }
 
     private func removeListeners() {
         for (id, addr, block) in listeners {
             var a = addr
-            AudioObjectRemovePropertyListenerBlock(id, &a, DispatchQueue.main, block)
+            let status = AudioObjectRemovePropertyListenerBlock(id, &a, DispatchQueue.main, block)
+            if status != noErr {
+                shutdownIssues.append(AudioIOError.coreAudio("Remove device listener", status).localizedDescription)
+            }
         }
         listeners.removeAll()
     }

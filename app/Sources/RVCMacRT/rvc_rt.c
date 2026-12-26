@@ -105,6 +105,8 @@ struct rvc_clock {
     _Atomic uint32_t seq;
     _Atomic uint64_t pos;
     _Atomic uint64_t host;
+    _Atomic uint64_t run_start;
+    _Atomic uint64_t end;
 };
 
 rvc_clock *rvc_clock_create(void) {
@@ -113,33 +115,57 @@ rvc_clock *rvc_clock_create(void) {
     atomic_init(&c->seq, 0);
     atomic_init(&c->pos, 0);
     atomic_init(&c->host, 0);
+    atomic_init(&c->run_start, 0);
+    atomic_init(&c->end, 0);
     return c;
 }
 
 void rvc_clock_destroy(rvc_clock *clock) { free(clock); }
 
-void rvc_clock_publish(rvc_clock *c, uint64_t position, uint64_t host_time) {
+static inline void publish_clock(rvc_clock *c, uint64_t position, uint64_t host_time,
+                                 uint64_t run_start, uint64_t end) {
     uint32_t s = atomic_load_explicit(&c->seq, memory_order_relaxed);
     atomic_store_explicit(&c->seq, s + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&c->pos, position, memory_order_relaxed);
     atomic_store_explicit(&c->host, host_time, memory_order_relaxed);
+    if (end != 0) {
+        atomic_store_explicit(&c->run_start, run_start, memory_order_relaxed);
+        atomic_store_explicit(&c->end, end, memory_order_relaxed);
+    }
     atomic_store_explicit(&c->seq, s + 2, memory_order_release);
 }
 
 int rvc_clock_read(const rvc_clock *cc, uint64_t *position, uint64_t *host_time, uint64_t *publishes) {
-    rvc_clock *c = (rvc_clock *)cc;
+    return rvc_clock_read_range(cc, position, host_time, publishes, NULL, NULL);
+}
+
+void rvc_clock_publish(rvc_clock *c, uint64_t position, uint64_t host_time) {
+    publish_clock(c, position, host_time, 0, 0);
+}
+
+void rvc_clock_publish_range(rvc_clock *c, uint64_t position, uint64_t host_time,
+                             uint64_t run_start, uint64_t end) {
+    publish_clock(c, position, host_time, run_start, end);
+}
+
+int rvc_clock_read_range(const rvc_clock *c, uint64_t *position, uint64_t *host_time,
+                         uint64_t *publishes, uint64_t *run_start, uint64_t *end) {
     for (int i = 0; i < 64; i++) {
         uint32_t s1 = atomic_load_explicit(&c->seq, memory_order_acquire);
         if (s1 == 0) return 0;  // never published
         if (s1 & 1u) continue;  // write in progress
         uint64_t p = atomic_load_explicit(&c->pos, memory_order_relaxed);
         uint64_t h = atomic_load_explicit(&c->host, memory_order_relaxed);
+        uint64_t first = run_start ? atomic_load_explicit(&c->run_start, memory_order_relaxed) : 0;
+        uint64_t limit = end ? atomic_load_explicit(&c->end, memory_order_relaxed) : 0;
         atomic_thread_fence(memory_order_acquire);
         uint32_t s2 = atomic_load_explicit(&c->seq, memory_order_relaxed);
         if (s1 == s2) {
             *position = p;
             *host_time = h;
+            if (run_start) *run_start = first;
+            if (end) *end = limit;
             // every publish leaves the sequence even and two higher, so it counts them
             if (publishes) *publishes = s1 / 2;
             return 1;
@@ -152,6 +178,8 @@ void rvc_clock_reset(rvc_clock *c) {
     atomic_store(&c->seq, 0);
     atomic_store(&c->pos, 0);
     atomic_store(&c->host, 0);
+    atomic_store(&c->run_start, 0);
+    atomic_store(&c->end, 0);
 }
 
 // ---------------------------------------------------------------------------

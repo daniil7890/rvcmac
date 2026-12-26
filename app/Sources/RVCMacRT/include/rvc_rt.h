@@ -53,6 +53,12 @@ void rvc_clock_publish(rvc_clock *clock, uint64_t position, uint64_t host_time);
 /// run, which tells how many callbacks actually happened between two reads — the timestamps
 /// alone cannot, a device that stalls keeps its grid but skips callbacks.
 int rvc_clock_read(const rvc_clock *clock, uint64_t *position, uint64_t *host_time, uint64_t *publishes);
+/// Output only. [run_start, end) contains contiguous reads. The host time
+/// anchors position, the start of the most recent nonempty read within it.
+void rvc_clock_publish_range(rvc_clock *clock, uint64_t position, uint64_t host_time,
+                             uint64_t run_start, uint64_t end);
+int rvc_clock_read_range(const rvc_clock *clock, uint64_t *position, uint64_t *host_time,
+                         uint64_t *publishes, uint64_t *run_start, uint64_t *end);
 void rvc_clock_reset(rvc_clock *clock);
 
 // ---------------------------------------------------------------------------

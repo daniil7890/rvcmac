@@ -299,6 +299,146 @@ class TestSynthControl(unittest.TestCase):
         self.assertEqual(sum(r['requested'] for r in result.values()), 48)
 
 
+class TestPitchWindows(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('f0_windows', Path(__file__).with_name('f0_windows.py'))
+        cls.win = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.win)
+
+    def test_fft_pair_weights_match_direct_sums(self):
+        rng = np.random.default_rng(42)
+        signal = rng.normal(size=(3, 1024)) + 2.5
+        t = np.arange(1024)-511.5
+        g = np.exp(-.25*(t/80)**2)
+        corr, ms = stages._centered_corr(signal, 245)
+        centered = signal - np.average(signal, weights=g*g, axis=1)[:, None]
+        np.testing.assert_allclose(ms, np.average(centered**2, weights=g*g, axis=1))
+        for lag in (1, 15, 73, 245, 246):
+            weight = g[lag:]*g[:-lag]
+            a, b = centered[:, lag:], centered[:, :-lag]
+            direct = (weight*a*b).sum(axis=1)/np.sqrt((weight*a*a).sum(axis=1)*(weight*b*b).sum(axis=1))
+            np.testing.assert_allclose(corr[:, lag-1], direct, atol=1e-12)
+
+    def test_clean_harmonics_missing_fundamental_and_noise(self):
+        rng = np.random.default_rng(42)
+        hz = np.repeat([65.5, 80., 110., 220., 330., 440., 660., 880., 1000.], 16)
+        p = 2*np.pi*(hz[:, None]*np.arange(1024)/16000 + rng.random((len(hz), 1)))
+        grid = np.full((len(hz), 1), 512)
+        for x in (np.sin(p), .25*np.sin(p)+np.sin(2*p)+.5*np.sin(3*p), np.sin(2*p)+np.sin(3*p)):
+            y = stages.track(x, grid, centered=True).ravel()
+            self.assertTrue(np.all(y > 0))
+            self.assertLess(np.abs(1200*np.log2(y/hz)).max(), 100)
+        noise = rng.normal(size=p.shape)
+        self.assertTrue(np.all(stages.track(noise, grid, centered=True) == 0))
+
+    def test_no_padding_and_no_octave_correction_from_target(self):
+        grid = np.array([[511, 512, 513]])
+        signal = tone(1024, 880)[None, :]
+        local = stages.track(signal, grid, centered=True)
+        self.assertTrue(np.isnan(local[0, [0, 2]]).all())
+        row = self.win.tally(np.full(grid.shape, 440.), (stages.track(signal, grid), local),
+                             np.ones_like(grid, dtype=bool))
+        self.assertEqual(row['common'], 1)
+        self.assertEqual(row['local']['sharedErrors'], 1)
+        self.assertEqual(row['disagree'], 0)
+        self.assertEqual(stages.track(np.zeros_like(signal), grid, centered=True)[0, 1], 0)
+
+    def test_coverage_is_separate_from_changes_on_common_frames(self):
+        row = self.win.tally(np.array([220., 220., 220., 0.]),
+                             (np.array([220., 440., 0., 440.]), np.array([440., 0., 220., 440.])),
+                             np.ones(4, dtype=bool))
+        self.assertEqual(row['voiced'], 3)
+        self.assertEqual(row['common'], 1)
+        self.assertEqual(row['wide'], dict(detected=2, errors=1, sharedErrors=0))
+        self.assertEqual(row['local'], dict(detected=2, errors=1, sharedErrors=1))
+
+    def test_octave_distinguishes_silence_from_a_missing_peak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp)/'base', Path(tmp)/'high'
+            for folder, shift in ((a, 0), (b, 12)):
+                folder.mkdir()
+                m = fixture(folder, synth_hz=220 if shift == 0 else 440)
+                m.update(pitch=shift, protect=.5, nsfPhase='reset', compute='cpu',
+                         inputRate=16000, indexRatio=.75, gateDB=-60, gateHysteresisDB=6,
+                         gateHoldMs=200, warmup=10)
+                for block in m['blocks']:
+                    block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64,
+                                 gain=1, shiftedHz=[220 if shift == 0 else 440]*16)
+                (folder/'manifest.json').write_text(json.dumps(m))
+            row = self.win.octave(a, b)['synth']
+            self.assertEqual(row['base'], row['retained'])
+            self.assertEqual(row['byTarget']['660']['base'], row['base'])
+            self.assertGreater(row['base'], 0)
+            with self.assertRaises(ValueError):
+                self.win.octave(b, a)
+            data = np.fromfile(b/'audio.f32', dtype='<f4').reshape(8, -1)
+            for x, field in ((0., 'belowBoth'), (np.random.default_rng(42).normal(size=(8, 2080)), 'aboveBoth')):
+                data[:, 1600:3680] = x
+                data.tofile(b/'audio.f32')
+                row = self.win.octave(a, b)['synth']
+                self.assertEqual(row['neither'], row['base'])
+                self.assertEqual(row[field], row['base'])
+            m['blocks'][0]['rawHz'][0] = 100
+            (b/'manifest.json').write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, 'matched natural'):
+                self.win.octave(a, b)
+
+    def test_constant_sweep_accepts_cross_tracker_and_detects_wrong_tone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp)/'first', Path(tmp)/'second'
+            for folder, hz in ((a, 220), (b, 440)):
+                folder.mkdir()
+                m = fixture(folder)
+                m.update(tracker='swiftf0' if folder == a else 'fcpe', controlHz=hz,
+                         protect=.5, nsfPhase='reset', compute='cpu', inputRate=16000,
+                         indexRatio=.75, gateDB=-60, gateHysteresisDB=6, gateHoldMs=200, warmup=10)
+                for block in m['blocks']:
+                    block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64,
+                                 gain=1, shiftedHz=[hz*2]*16)
+                (folder/'manifest.json').write_text(json.dumps(m))
+            result = self.win.constants(a, b)
+            self.assertEqual(result['oscillator'][1]['local']['errors'], 0)
+            self.assertEqual(result['synth'][0]['local']['errors'], 0)
+            self.assertEqual(result['synth'][1]['local']['errors'], result['cells'])
+            correct, wrong = [item['spectrum'] for item in result['synth']]
+            self.assertEqual(correct['peakNear'], result['cells'])
+            self.assertGreater(correct['fractionSum']/correct['active'], .99)
+            self.assertEqual(wrong['peakNear'], 0)
+            self.assertLess(wrong['fractionSum']/wrong['active'], .01)
+            with self.assertRaises(ValueError):
+                self.win.compare(a, b)
+            fixture(b, synth_hz=0)
+            self.assertEqual(self.win.spectrum(stages.read_trace(b), np.array([4]), 440)['active'], 0)
+
+    def test_paired_traces_validate_noise_pitch_and_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = (Path(tmp)/label for label in ('swiftf0', 'fcpe'))
+            for folder in (a, b):
+                folder.mkdir()
+                m = fixture(folder)
+                m.update(tracker=folder.name, protect=.5, nsfPhase='reset', compute='cpu',
+                         inputRate=16000, indexRatio=.75, gateDB=-60, gateHysteresisDB=6,
+                         gateHoldMs=200, warmup=10)
+                for block in m['blocks']:
+                    block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64, gain=1)
+                (folder/'manifest.json').write_text(json.dumps(m))
+            result = self.win.compare(a, b)
+            self.assertGreater(result['swiftf0']['synth']['matched']['all']['common'], 0)
+            with self.assertRaises(ValueError):
+                self.win.compare(b, a)
+            path = b/'manifest.json'
+            m['blocks'][0]['noiseSHA256'] = 'f'*64
+            path.write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, 'different tensor'):
+                self.win.compare(a, b)
+            m['blocks'][0]['noiseSHA256'] = 'b'*64
+            m['blocks'][0]['rawHz'][7] = 330
+            path.write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, 'pitch multiplier'):
+                self.win.compare(a, b)
+
+
 class TestPitchTransitions(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location('pitch_transitions', Path(__file__).with_name('pitch_transitions.py'))
@@ -338,6 +478,15 @@ class TestPitchTransitions(unittest.TestCase):
     def test_controls_are_qualified_and_order_matters(self):
         paths = [self.trace(p) for p in ('constant', 'step', 'glide', 'gap')]
         result = self.pt.compare(*paths)
+        spec = importlib.util.spec_from_file_location('f0_windows', Path(__file__).with_name('f0_windows.py'))
+        windows = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(windows)
+        control = windows.compare(paths[1], paths[2])
+        step = control['step']['oscillator']['switch']
+        self.assertEqual(step['voiced'], step['common'])
+        self.assertEqual(step['wide']['errors'], result['oscillator']['switch']['first']['errors'])
+        self.assertLess(step['local']['errors'], step['wide']['errors'])
+        self.assertEqual(control['glide']['oscillator']['switch']['local']['errors'], 0)
         self.assertGreater(result['synth']['switch']['cells'], 0)
         self.assertEqual(result['oscillator']['gap']['detected'], 0)
         self.assertGreater(result['oscillator']['gap']['cells'], 0)

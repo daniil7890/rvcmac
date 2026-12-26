@@ -9,9 +9,27 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 
-def track(x, centers, ratio=1.0):
+def _centered_corr(w, hi):
+    """Gaussian pair weights, sigma 5 ms at the midpoint of each lagged pair."""
+    # g(t)*g(t+lag) is proportional to a Gaussian on t+lag/2. Normalise
+    # BOTH energies with those same weights rather than tapering the signal.
+    t = np.arange(w.shape[1]) - (w.shape[1]-1)/2
+    g = np.exp(-0.25*(t/80)**2)
+    weight = g*g / (g*g).sum()
+    w = w - (weight*w).sum(axis=1, keepdims=True)
+    square = w*w
+    n = 2*w.shape[1]
+    lags = np.arange(1, hi+2)
+    numerator = np.fft.irfft(np.abs(np.fft.rfft(g*w, n))**2, n)[:, lags]
+    energy = np.fft.irfft(np.fft.rfft(g*square, n)*np.conj(np.fft.rfft(g, n)), n)
+    denom = np.sqrt(np.maximum(energy[:, lags], 0)*np.maximum(energy[:, -lags], 0))
+    return numerator / np.maximum(denom, 1e-14), (weight*square).sum(axis=1)
+
+
+def track(x, centers, ratio=1.0, *, centered=False):
     """Independent 64 ms normalized autocorrelation at 16 kHz, in batches.
     Zero = unvoiced, NaN = incomplete support. Never join separate synthesis windows.
+    Optional centered weighting is for offline sensitivity checks only.
     """
     half = 512
     lo = max(2, int(16000 / (1046.5 * ratio)))
@@ -21,17 +39,21 @@ def track(x, centers, ratio=1.0):
     for start in range(0, len(rows), 256):
         r, c = rows[start:start+256], cols[start:start+256]
         w = x[r[:, None], centers[r, c, None] + np.arange(-half, half)].astype(float)
-        w -= w.mean(axis=1, keepdims=True)
-        power = np.cumsum(w*w, axis=1)
-        full = power[:, -1:]
-        ac = np.fft.irfft(np.abs(np.fft.rfft(w, 2048)) ** 2)[:, 1:hi+2]
-        lags = np.arange(1, hi+2)
-        norm = np.sqrt(power[:, -lags-1] * np.maximum(full - power[:, lags-1], 0))
-        corr = ac / np.maximum(norm, 1e-14)
+        if centered:
+            corr, mean_square = _centered_corr(w, hi)
+        else:
+            w -= w.mean(axis=1, keepdims=True)
+            power = np.cumsum(w*w, axis=1)
+            full = power[:, -1:]
+            ac = np.fft.irfft(np.abs(np.fft.rfft(w, 2048)) ** 2)[:, 1:hi+2]
+            lags = np.arange(1, hi+2)
+            norm = np.sqrt(power[:, -lags-1] * np.maximum(full - power[:, lags-1], 0))
+            corr = ac / np.maximum(norm, 1e-14)
+            mean_square = full[:, 0] / w.shape[1]
         mid = corr[:, lo-1:hi]
         peaks = (mid > corr[:, lo-2:hi-1]) & (mid >= corr[:, lo:hi+1])
         peaks &= mid >= np.maximum(0.65, 0.9 * mid.max(axis=1, keepdims=True))
-        voiced = peaks.any(axis=1) & (full[:, 0] > w.shape[1] * 1e-6)
+        voiced = peaks.any(axis=1) & (mean_square > 1e-6)
         k = peaks.argmax(axis=1) + lo - 1
         left, top, right = corr[np.arange(len(k))[:, None], k[:, None] + [-1, 0, 1]].T
         delta = np.clip((right-left) / np.maximum(2*(2*top-right-left), 1e-12), -0.5, 0.5)

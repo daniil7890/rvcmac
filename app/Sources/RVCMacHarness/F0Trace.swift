@@ -16,9 +16,9 @@ final class F0Trace {
 
     struct Manifest: Encodable {
         let schema = 1
-        let tracker = "fcpe"
+        let tracker: String
         let hop16 = 160
-        let center16 = -272  // converter padding -432 plus one discarded frame
+        let center16: Int  // target grid, relative to t * 160
         let commit: String
         let compute: String
         let inputRate: Double
@@ -30,12 +30,13 @@ final class F0Trace {
         let blocks: [FrameBlock]
     }
 
-    let probe = F0Probe()
+    let probe: F0Probe
     private let directory: URL
     private let file: FileHandle
     private var blocks: [FrameBlock] = []
 
-    init(directory: URL) throws {
+    init(directory: URL, swiftF0Center16: Int?) throws {
+        probe = F0Probe(swiftF0Center16: swiftF0Center16)
         self.directory = directory
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -53,7 +54,7 @@ final class F0Trace {
         guard skipped == 0, !flags.contains(.nan), !flags.contains(.bypass),
               probe.mixed.count == pipeline.blockOut, pipeline.outCount == pipeline.blockOut,
               probe.phase.count == cfg.R + 1, cfg.skip + cfg.R == cfg.F,
-              model.fcpe.frames == cfg.F + 1, model.upp * 100 == model.voice.sr,
+              model.upp * 100 == model.voice.sr,
               pipeline.state.audio.count == cfg.R * model.upp else {
             throw HarnessError("invalid or discontinuous F0 trace at block \(blocks.count)")
         }
@@ -75,13 +76,14 @@ final class F0Trace {
         try file.close()
         let cfg = pipeline.cfg
         let model = pipeline.state.model
-        let manifest = Manifest(commit: commit, compute: compute, inputRate: inputRate,
+        let manifest = Manifest(tracker: model.tracker.rawValue, center16: probe.swiftF0Center16 ?? -272,
+                                commit: commit, compute: compute, inputRate: inputRate,
                                 indexRatio: params.indexRatio, protect: params.protect,
                                 gateDB: params.gateDB, gateHysteresisDB: params.gateHysteresisDB,
                                 gateHoldMs: params.gateHoldMs, warmup: warmup,
                                 seed: seed, pitch: params.pitch, modelRate: model.voice.sr,
                                 outputRate: Int(pipeline.outRate), blockF: cfg.blockF, skip: cfg.skip,
-                                regionF: cfg.R, fadeSamples: pipeline.cf, threshold: model.fcpe.threshold,
+                                regionF: cfg.R, fadeSamples: pipeline.cf, threshold: model.pitchThreshold,
                                 blocks: blocks)
         try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("manifest.json"),
                                                  options: .atomic)

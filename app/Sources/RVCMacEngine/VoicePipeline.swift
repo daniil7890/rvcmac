@@ -64,6 +64,8 @@ package final class ModelState {
     package var dots: [Float] = []
     package var phone: [Float] = []
     package var latent: [Float] = []
+    var swiftPitch: [Float] = []
+    var swiftConfidence: [Float] = []
     package var audio: [Float] = []
     package var mixed: [Float] = []
 
@@ -79,9 +81,12 @@ package final class ModelState {
         synthInput = try MLDictionaryFeatureProvider(dictionary: [
             "phone": phoneArray, "pitch": pitchArray, "noise": noiseArray, "sine": sineArray,
         ])
-        let m = model.fcpe
-        let c0 = 1200 * log2(m.f0Min / 10), c1 = 1200 * log2(m.f0Max / 10)
-        centTable = (0..<m.outDims).map { Float(c0 + (c1 - c0) * Double($0) / Double(m.outDims - 1)) }
+        if case .fcpe(let m) = model.pitchMeta {
+            let c0 = 1200 * log2(m.f0Min / 10), c1 = 1200 * log2(m.f0Max / 10)
+            centTable = (0..<m.outDims).map { Float(c0 + (c1 - c0) * Double($0) / Double(m.outDims - 1)) }
+        } else {
+            centTable = []
+        }
         outResampler = Resampler(from: Double(model.voice.sr), to: outRate)
     }
 }
@@ -244,15 +249,26 @@ package final class VoicePipeline {
         Self.copy(phone, into: &s.phone)
         times[.embedder] = msSince(t)
 
-        // 2. FCPE -> f0 per 10 ms frame
+        // 2. Pitch tracker -> f0 per 10 ms frame
         t = nowNs()
         let pitchOut = try model.pitchModel.prediction(from: s.audioInput)
-        guard let latent = pitchOut.featureValue(for: "latent")?.multiArrayValue else {
-            throw NSError(domain: "RVCMac", code: 2, userInfo: [NSLocalizedDescriptionKey: "fcpe output missing"])
-        }
-        Self.copy(latent, into: &s.latent)
         f0Probe?.begin(frames: cfg.F)
-        decodeF0(s)
+        switch model.pitchMeta {
+        case .fcpe(let meta):
+            guard let latent = pitchOut.featureValue(for: "latent")?.multiArrayValue,
+                  latent.count == meta.frames * meta.outDims else { throw PitchFailure.output }
+            Self.copy(latent, into: &s.latent)
+            decodeF0(s, meta: meta)
+        case .swiftf0(let meta):
+            guard let pitch = pitchOut.featureValue(for: "pitch")?.multiArrayValue,
+                  let confidence = pitchOut.featureValue(for: "confidence")?.multiArrayValue,
+                  pitch.shape.map(\.intValue) == [1, meta.frames], confidence.shape == pitch.shape,
+                  pitch.dataType == .float32, confidence.dataType == .float32 else { throw PitchFailure.output }
+            Self.copy(pitch, into: &s.swiftPitch)
+            Self.copy(confidence, into: &s.swiftConfidence)
+            try SwiftF0Decoder.decode(audio: win, pitch: s.swiftPitch, confidence: &s.swiftConfidence,
+                                      output: &f0, meta: meta, probe: f0Probe)
+        }
         f0Probe?.decodedHz = f0
         let shift = powf(2, Float(p.pitch) / 12)
         for i in 0..<f0.count { f0[i] *= shift }
@@ -431,10 +447,10 @@ package final class VoicePipeline {
         }
     }
 
-    private func decodeF0(_ s: ModelState) {
-        let dims = s.model.fcpe.outDims
+    private func decodeF0(_ s: ModelState, meta: FcpeMeta) {
+        let dims = meta.outDims
         let frames = s.latent.count / dims
-        let thr = Float(s.model.fcpe.threshold)
+        let thr = Float(meta.threshold)
         for i in 0..<f0.count { f0[i] = 0 }
         let start = max(frames - cfg.F, 0)  // keep the newest F frames
         s.latent.withUnsafeBufferPointer { values in

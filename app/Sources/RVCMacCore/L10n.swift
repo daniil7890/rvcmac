@@ -523,8 +523,8 @@ public enum Loc {
             "Underruns (events)",
         "Ресемплинг входа":
             "Input resampling",
-        "Тон (FCPE)":
-            "Pitch (FCPE)",
+        "Определение тона":
+            "Pitch tracking",
         "Признаки / index":
             "Features / index",
         "Возбуждение (NSF)":

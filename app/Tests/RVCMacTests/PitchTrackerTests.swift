@@ -1,0 +1,71 @@
+import XCTest
+@testable import RVCMacEngine
+import RVCMacCore
+
+final class PitchTrackerTests: XCTestCase {
+    private let sha = "6385e8c2ebc3872e82c9ff5946228de44cd3be77a750ea53698b7dbfe94b0a22"
+
+    private func metadata(n: Int = 1280, hop: Int = 256) -> SwiftF0Metadata {
+        SwiftF0Metadata(kind: "swiftf0", weightsSha256: sha, version: 1, n: n, frames: n/256,
+                        hop: hop, center16: -272, threshold: 0.5)
+    }
+
+    private func decode(_ pitch: [Float], confidence: [Float], audio: [Float]? = nil,
+                        hop: Int = 256) throws -> [Float] {
+        var c = confidence
+        let input = audio ?? [Float](repeating: 0.2, count: 1280)
+        var out = [Float](repeating: .nan, count: input.count/160)
+        try SwiftF0Decoder.decode(audio: input, pitch: pitch, confidence: &c,
+                                  output: &out, meta: metadata(n: input.count, hop: hop), probe: nil)
+        return out
+    }
+
+    func testLegacyFCPEAndUnknownTracker() throws {
+        let data = Data(#"{"frames":9,"out_dims":360,"f0_min":32.7,"f0_max":1975.5,"threshold":0.006}"#.utf8)
+        let model = try PitchMetadata.read(data, tracker: .fcpe, samples: 1280, frames: 8)
+        XCTAssertEqual(model.threshold, 0.006)
+        XCTAssertNil(PitchTracker(rawValue: "new"))
+        let wrong = Data(#"{"kind":"swiftf0","frames":9,"out_dims":95,"f0_min":46,"f0_max":2093,"threshold":0.5}"#.utf8)
+        XCTAssertThrowsError(try PitchMetadata.read(wrong, tracker: .fcpe, samples: 1280, frames: 8))
+        XCTAssertThrowsError(try PitchMetadata.read(data, tracker: .fcpe, samples: 1600, frames: 8))
+    }
+
+    func testNonIntegralHopCountClampsFinalFrame() throws {
+        let input = [Float](repeating: 0.1, count: 10560)
+        let out = try decode([Float](repeating: 220, count: 41),
+                             confidence: [Float](repeating: 0.9, count: 41), audio: input)
+        XCTAssertEqual(out.count, 66)
+        XCTAssertTrue(out.allSatisfy { abs($0 - 220) < 0.001 })
+    }
+
+    func testPitchUsesLogFrequencyAndAbsoluteSamplePosition() throws {
+        let out = try decode([100, 200, 400, 800, 1600], confidence: [1, 1, 1, 1, 1])
+        for i in out.indices {
+            let expected = 100 * exp2f(max(0, Float(160*i - 272)/256))
+            XCTAssertEqual(out[i], expected, accuracy: 0.002)
+        }
+    }
+
+    func testSilenceAndNearestNeighbourVoicing() throws {
+        let pitch: [Float] = [100, 150, 200, 210, 230]
+        let conf: [Float] = [0.5, 0, 0.9, 0.9, 0.9]
+        let out = try decode(pitch, confidence: conf)
+        XCTAssertEqual(out[2], 100)  // 48 samples after the first frame
+        XCTAssertEqual(out[3], 0)    // 48 samples before an unvoiced frame
+        XCTAssertEqual(out[4], 0)
+        XCTAssertEqual(out[5], 200, accuracy: 1)
+        let silent = try decode(pitch, confidence: conf, audio: [Float](repeating: 0, count: 1280))
+        XCTAssertTrue(silent.allSatisfy { $0 == 0 })
+    }
+
+    func testInvalidDataCannotReachLogarithm() {
+        let ok: [Float] = [1, 1, 1, 1, 1]
+        for x: Float in [0, -1, .nan, .infinity] {
+            XCTAssertThrowsError(try decode([x, 1, 1, 1, 1], confidence: ok))
+        }
+        XCTAssertThrowsError(try decode(ok, confidence: [1, 1, .nan, 1, 1]))
+        XCTAssertThrowsError(try decode(ok, confidence: [], hop: 0))
+        XCTAssertThrowsError(try decode(ok, confidence: [1]))
+        XCTAssertThrowsError(try decode([], confidence: ok))
+    }
+}

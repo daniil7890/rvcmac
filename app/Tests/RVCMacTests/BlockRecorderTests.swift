@@ -151,6 +151,12 @@ final class BlockRecorderTests: XCTestCase {
         let old = try JSONSerialization.data(withJSONObject: obj)
         let decoded = try ReportMath.decoder().decode(Report.self, from: old)
         XCTAssertNil(decoded.resourceTrace)
+        XCTAssertNil(decoded.config.pitchTracker)
+        var legacy = decoded
+        legacy.stages["pitch_fcpe"] = Distribution.of([1, 2, 3])
+        XCTAssertEqual(legacy.distribution(for: .pitch)?.count, 3)
+        legacy.config.pitchTracker = "swiftf0"
+        XCTAssertNotEqual(legacy.config.comparableKey, decoded.config.comparableKey)
         XCTAssertEqual(decoded.counters.trimEvents, 0)
     }
 

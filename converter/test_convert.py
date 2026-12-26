@@ -118,5 +118,85 @@ class FcpePinningTests(unittest.TestCase):
         self.assertEqual(self.convert.find_fcpe_weights(), (self.okada, "okada"))
 
 
+class SwiftF0Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.convert = _load_convert()
+        import swiftf0_export
+        cls.export = swiftf0_export
+
+    def setUp(self):
+        from pathlib import Path
+        import json
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.voice = self.root/"voices"/"fixture"
+        self.voice.mkdir(parents=True)
+        self.args = types.SimpleNamespace(name="fixture", models_dir=str(self.root),
+                                          pitch_tracker="swiftf0", swiftf0_model=None,
+                                          block_ms=100, extra_ms=500, crossfade_ms=50)
+        self.cfg = self.convert.LatencyConfig(100, 500, 50)
+        self.shared = self.root/"shared"/"N10560"
+        for name in ("embedder", "fcpe"):
+            path = self.shared/(name+".mlpackage")
+            path.mkdir(parents=True)
+            (path/"Manifest.json").write_text("{}")
+        (self.shared/"fcpe.json").write_text('{"frames":67}')
+        self.manifest = self.voice/"voice.json"
+        config = dict(self.cfg.as_dict(), shared="shared/N10560")
+        self.before = dict(name="fixture", configs={self.cfg.key: config, "other": {"untouched": True}})
+        self.manifest.write_text(json.dumps(self.before))
+
+    def testWrongWeightsCannotReplaceVoice(self):
+        before = self.manifest.read_bytes()
+        self.args.swiftf0_model = self.manifest
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.convert.cmd_tracker(self.args)
+        self.assertEqual(self.manifest.read_bytes(), before)
+        self.assertFalse((self.shared/self.export.CACHE).exists())
+
+    def testFailedExportCannotPublishPartialCache(self):
+        from unittest.mock import patch
+        before = self.manifest.read_bytes()
+        with patch.object(self.export, "checked_bytes", return_value=b""), \
+                patch.object(self.export, "export", side_effect=ValueError("parity")):
+            with self.assertRaisesRegex(ValueError, "parity"):
+                self.convert.cmd_tracker(self.args)
+        self.assertFalse((self.shared/self.export.CACHE).exists())
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def testMigrationReuseAndRollbackWithoutSynthOrSource(self):
+        import json
+        from unittest.mock import patch
+
+        def fake_export(data, n, directory):
+            target = directory/"pitch.mlpackage"
+            target.mkdir()
+            (target/"Manifest.json").write_text("{}")
+            (target/"model").write_bytes(b"fixture")
+
+        with patch.object(self.export, "checked_bytes", return_value=b""), \
+                patch.object(self.export, "export", side_effect=fake_export) as build:
+            self.convert.cmd_tracker(self.args)
+            self.convert.cmd_tracker(self.args)
+            self.assertEqual(build.call_count, 1)
+        updated = json.loads(self.manifest.read_text())
+        self.assertEqual(updated["configs"][self.cfg.key]["pitch_tracker"], "swiftf0")
+        self.args.pitch_tracker = "fcpe"
+        self.convert.cmd_tracker(self.args)
+        self.assertEqual(json.loads(self.manifest.read_text()), self.before)
+        self.args.pitch_tracker = "swiftf0"
+        (self.shared/self.export.CACHE/"pitch.mlpackage"/"model").write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            self.convert.cmd_tracker(self.args)
+        self.assertEqual(json.loads(self.manifest.read_text()), self.before)
+
+    def testRejectsDirectoryEscape(self):
+        self.args.name = ".."
+        with self.assertRaises(ValueError):
+            self.convert.cmd_tracker(self.args)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

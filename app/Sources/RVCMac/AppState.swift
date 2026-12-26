@@ -692,6 +692,7 @@ final class AppState: ObservableObject {
         var config = Report.ConfigInfo(compute: compute.rawValue, blockMs: cfg.blockMs, extraMs: cfg.extraMs, crossfadeMs: cfg.crossfadeMs,
                                        inputRate: device.inputRate, outputRate: device.outputRate,
                                        pitch: Int(pitch.rounded()), indexRatio: indexRatio, protect: protect, gateDB: gateDB)
+        config.pitchTracker = model.tracker.rawValue
         config.inputBufferFrames = device.inputBufferFrames
         config.outputBufferFrames = device.outputBufferFrames
         if !anonymizeReports {

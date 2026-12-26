@@ -4,7 +4,7 @@ import Foundation
 public enum Stage: Int, CaseIterable, Codable, Sendable {
     case inputResample   // device rate -> 16 kHz (accumulated since the previous block)
     case embedder        // ContentVec
-    case pitch           // FCPE + f0 decoding
+    case pitch           // pitch model + F0 decoding
     case features        // index retrieval, x2 upscale, protect
     case excitation      // coarse pitch, NSF sine, prior noise
     case synth           // RVC synthesizer
@@ -15,7 +15,7 @@ public enum Stage: Int, CaseIterable, Codable, Sendable {
         switch self {
         case .inputResample: return "input_resample"
         case .embedder: return "contentvec"
-        case .pitch: return "pitch_fcpe"
+        case .pitch: return "pitch_tracker"
         case .features: return "features_index"
         case .excitation: return "excitation"
         case .synth: return "synth_rvc"
@@ -28,7 +28,7 @@ public enum Stage: Int, CaseIterable, Codable, Sendable {
         switch self {
         case .inputResample: return tr("Ресемплинг входа")
         case .embedder: return "ContentVec"
-        case .pitch: return tr("Тон (FCPE)")
+        case .pitch: return tr("Определение тона")
         case .features: return tr("Признаки / index")
         case .excitation: return tr("Возбуждение (NSF)")
         case .synth: return tr("Синтезатор RVC")

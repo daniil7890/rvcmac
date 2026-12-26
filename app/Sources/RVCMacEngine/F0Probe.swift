@@ -11,7 +11,12 @@ package final class F0Probe {
     package internal(set) var segment: [Float] = []
     package internal(set) var mixed: [Float] = []
 
-    package init() {}
+    /// Offline calibration only. Never used by the app or timed runs.
+    package let swiftF0Center16: Int?
+
+    package init(swiftF0Center16: Int? = nil) {
+        self.swiftF0Center16 = swiftF0Center16
+    }
 
     func begin(frames: Int) {
         confidence = [Float](repeating: 0, count: frames)

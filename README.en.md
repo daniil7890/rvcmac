@@ -162,7 +162,9 @@ swift run -c release rvcmac-harness --synthetic 10 --voice NAME --block 50 --ext
 
 Pass `--input FILE` instead of `--synthetic` to use your own audio. The test WAVs in `TestAudio/` are not part of the repository.
 
-The unit tests (`cd app && swift test`, 137 tests) need XCTest, which only full Xcode provides, so they run in GitHub Actions on every push. The release archive is built only after the tests pass on the same commit.
+The 0.4.0 development branch supports [local SwiftF0 evaluation](docs/SWIFTF0.md). New profiles still use FCPE by default pending quality validation.
+
+The unit tests (`cd app && swift test`, 144 tests) need XCTest, which only full Xcode provides, so they run in GitHub Actions on every push. The release archive is built only after the tests pass on the same commit.
 
 ### Layout
 

@@ -86,5 +86,29 @@ class TestF0Stages(unittest.TestCase):
             stages.analyze(self.folder)
 
 
+class TestPitchPairs(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('compare_pitch', Path(__file__).with_name('compare_pitch.py'))
+        self.compare = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.compare)
+
+    def test_shared_lag_excludes_frames_missing_from_either_output(self):
+        ref = (np.full(30, 200.), np.ones(30, bool))
+        a = (np.full(32, 400.), np.ones(32, bool))
+        b = (np.full(32, 800.), np.ones(32, bool))
+        a[1][2:5] = False
+        b[1][-4:] = False
+        result = self.compare.paired(ref, [a, b], 2, 2)
+        self.assertEqual(result["ownPairs"], [27, 26])
+        self.assertEqual(result["sharedPairs"], 23)
+        self.assertEqual([x["gt100"] for x in result["metrics"]], [0, 1])
+
+    def test_too_few_pairs_give_no_verdict(self):
+        x = (np.full(15, 220.), np.ones(15, bool))
+        self.assertEqual(self.compare.paired(x, [x, x], 1, 0)["metrics"], [])
+        with self.assertRaises(ValueError):
+            self.compare.paired(x, [x, x], 1, 20)
+
+
 if __name__ == '__main__':
     unittest.main()

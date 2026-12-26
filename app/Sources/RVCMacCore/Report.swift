@@ -14,6 +14,11 @@ public struct Report: Codable, Sendable {
     public var stages: [String: Distribution]
     public var latency: LatencySummary?
     public var runs: [RunSummary]
+    /// Reports from 0.3 used the model-specific key even for experimental builds.
+    public func distribution(for stage: Stage) -> Distribution? {
+        stages[stage.key] ?? (stage == .pitch ? stages["pitch_fcpe"] : nil)
+    }
+
     public var counters: Counters
     public var resources: Resources?
     /// Resource time series (t in seconds since session start) for correlating memory/CPU
@@ -66,6 +71,7 @@ public struct Report: Codable, Sendable {
         public var crossfadeMs: Int
         public var inputRate: Double
         public var outputRate: Double
+        public var pitchTracker: String?
         public var pitch: Int
         public var indexRatio: Double
         public var protect: Double
@@ -89,7 +95,7 @@ public struct Report: Codable, Sendable {
 
         /// Parameters that make two reports comparable (devices and file names excluded).
         public var comparableKey: String {
-            "\(compute)|b\(blockMs)|e\(extraMs)|c\(crossfadeMs)|in\(Int(inputRate))|out\(Int(outputRate))|ir\(indexRatio)|pr\(protect)"
+            "\(compute)|b\(blockMs)|e\(extraMs)|c\(crossfadeMs)|in\(Int(inputRate))|out\(Int(outputRate))|ir\(indexRatio)|pr\(protect)|f0\(pitchTracker ?? "unknown")"
         }
     }
 
@@ -289,6 +295,7 @@ public enum ReportComparison {
         func cmp<T: Equatable>(_ name: String, _ x: T, _ y: T) { if x != y { d.append("\(name): \(x) → \(y)") } }
         cmp(tr("модель"), a.model.name, b.model.name)
         cmp(tr("вычисления"), a.config.compute, b.config.compute)
+        cmp(tr("Определение тона"), a.config.pitchTracker ?? "?", b.config.pitchTracker ?? "?")
         cmp(tr("блок, мс"), a.config.blockMs, b.config.blockMs)
         cmp(tr("контекст, мс"), a.config.extraMs, b.config.extraMs)
         cmp(tr("кроссфейд, мс"), a.config.crossfadeMs, b.config.crossfadeMs)
@@ -303,7 +310,7 @@ public enum ReportComparison {
     public static func rows(_ a: Report, _ b: Report) -> [ComparisonRow] {
         var out: [ComparisonRow] = []
         for s in Stage.allCases {
-            guard let da = a.stages[s.key], let db = b.stages[s.key], da.count > 0, db.count > 0 else { continue }
+            guard let da = a.distribution(for: s), let db = b.distribution(for: s), da.count > 0, db.count > 0 else { continue }
             out.append(ComparisonRow(metric: "\(s.title) p50", a: da.p50, b: db.p50))
             out.append(ComparisonRow(metric: "\(s.title) p95", a: da.p95, b: db.p95))
             if s == .total { out.append(ComparisonRow(metric: "\(s.title) p99", a: da.p99, b: db.p99)) }

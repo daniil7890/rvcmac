@@ -259,8 +259,8 @@ struct ReportSummaryView: View {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
                     GridRow { Text(""); Text("p50").bold(); Text("p95").bold(); Text("p99").bold(); Text(tr("макс")).bold() }
                     ForEach(Stage.allCases, id: \.rawValue) { st in
-                        if let d = report.stages[st.key], d.count > 0 {
-                            GridRow { Text(st.title); Text(ms(d.p50)); Text(ms(d.p95)); Text(ms(d.p99)); Text(ms(d.max)) }
+                        if let d = report.distribution(for: st), d.count > 0 {
+                            GridRow { Text(st == .pitch ? "\(st.title) · \(report.config.pitchTracker ?? "?")" : st.title); Text(ms(d.p50)); Text(ms(d.p95)); Text(ms(d.p99)); Text(ms(d.max)) }
                         }
                     }
                     if let l = report.latency, l.endToEnd.count > 0 {

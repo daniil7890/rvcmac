@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RVCMac model converter: RVC (.pth / .safetensors) + ContentVec + FCPE -> Core ML (.mlpackage).
+RVCMac model converter: RVC (.pth / .safetensors) + ContentVec + FCPE or SwiftF0 -> Core ML (.mlpackage).
 
 All shapes are static (fixed by the latency config) so Core ML can schedule the
 embedder and the synthesizer on the Apple Neural Engine.
@@ -10,12 +10,15 @@ Usage:
   convert.py config --name NAME --block-ms 250 --extra-ms 500 --crossfade-ms 100
 
 Layout of the models directory:
-  shared/N{samples}/embedder.mlpackage, fcpe.mlpackage, fcpe.json
+  shared/N{samples}/embedder.mlpackage and either fcpe.mlpackage + fcpe.json
+  or swiftf0-v1-6385e8c2/pitch.mlpackage + pitch.json
   voices/<name>/voice.json, source.<ext>, synth_<key>.mlpackage
 """
 import argparse
 import json
 import os
+from pathlib import Path
+import tempfile
 import re
 import shutil
 import sys
@@ -453,7 +456,7 @@ def build_fcpe(out_dir, lc: LatencyConfig):
         json.dump(meta, f, indent=2)
 
 
-def ensure_shared(models_dir, lc: LatencyConfig):
+def ensure_shared(models_dir, lc, tracker='fcpe', swiftf0_model=None):
     out_dir = os.path.join(models_dir, "shared", f"N{lc.N}")
     os.makedirs(out_dir, exist_ok=True)
     meta_path = os.path.join(out_dir, "shared.json")
@@ -462,6 +465,20 @@ def ensure_shared(models_dir, lc: LatencyConfig):
         meta["E"] = build_embedder(out_dir, lc)
     else:
         log(f"  embedder for N={lc.N} already exists")
+    if tracker == "swiftf0":
+        from swiftf0_export import ensure
+        ensure(out_dir, lc.N, swiftf0_model)
+    elif tracker == "fcpe":
+        ensure_fcpe(out_dir, lc)
+    else:
+        raise ValueError("unsupported pitch tracker")
+    meta["N"] = lc.N
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
+    return meta["E"]
+
+
+def ensure_fcpe(out_dir, lc):
     fcpe_json = os.path.join(out_dir, "fcpe.json")
     fcpe_meta = None
     if os.path.exists(fcpe_json):
@@ -470,15 +487,13 @@ def ensure_shared(models_dir, lc: LatencyConfig):
                 fcpe_meta = json.load(f)
         except (OSError, json.JSONDecodeError):
             log("  fcpe.json is unreadable — rebuilding fcpe")
+    if fcpe_meta is not None and fcpe_meta.get("kind", "fcpe") != "fcpe":
+        raise ValueError("the FCPE cache contains a different tracker")
     if not os.path.exists(os.path.join(out_dir, "fcpe.mlpackage")) or fcpe_meta is None:
         build_fcpe(out_dir, lc)
     else:
         log(f"  fcpe for N={lc.N} already exists (source={fcpe_meta.get('weights_source', 'unknown')} "
             f"sha256={fcpe_meta.get('weights_sha256', 'unknown')})")
-    meta["N"] = lc.N
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
-    return meta["E"]
 
 
 # ----------------------------------------------------------------------------
@@ -655,15 +670,55 @@ def safe_name(s):
 
 
 def write_voice(voice_dir, voice):
-    with open(os.path.join(voice_dir, "voice.json"), "w") as f:
-        json.dump(voice, f, indent=2, ensure_ascii=False)
+    with tempfile.TemporaryDirectory(dir=voice_dir) as tmp:
+        staged = Path(tmp)/"voice.json"
+        staged.write_text(json.dumps(voice, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(staged, Path(voice_dir)/"voice.json")
 
 
-def build_config(models_dir, voice_dir, voice, lc):
-    E = ensure_shared(models_dir, lc)
+def cmd_tracker(a):
+    """Switch one existing configuration without touching its synth or source."""
+    if a.name in ("", ".", "..") or Path(a.name).name != a.name:
+        raise ValueError("invalid voice name")
+    models = Path(a.models_dir).resolve()
+    directory = models/"voices"/a.name
+    if directory.resolve() != directory:
+        raise ValueError("voice must be inside models/voices")
+    path = directory/"voice.json"
+    if path.is_symlink():
+        raise ValueError("invalid voice manifest")
+    voice = json.loads(path.read_text())
+    lc = LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms)
+    cfg = voice["configs"][lc.key]
+    if (voice["name"] != a.name or cfg["shared"] != f"shared/N{lc.N}"
+            or any(cfg[k] != v for k, v in lc.as_dict().items())):
+        raise ValueError("configuration geometry mismatch")
+    shared = models/cfg["shared"]
+    if shared.resolve() != shared or not (shared/"embedder.mlpackage/Manifest.json").is_file():
+        raise ValueError("invalid shared model folder")
+    if a.pitch_tracker == "swiftf0":
+        from swiftf0_export import ensure
+        ensure(shared, lc.N, a.swiftf0_model)
+        cfg["pitch_tracker"] = "swiftf0"
+    else:
+        meta = json.loads((shared/"fcpe.json").read_text())
+        if (meta.get("kind", "fcpe") != "fcpe" or meta.get("frames") != lc.F+1
+                or not (shared/"fcpe.mlpackage/Manifest.json").is_file()):
+            raise ValueError("no compatible FCPE rollback package")
+        cfg.pop("pitch_tracker", None)
+    write_voice(directory, voice)
+    log(f"DONE: {lc.key} pitch tracker = {a.pitch_tracker}")
+
+
+def build_config(models_dir, voice_dir, voice, lc, options):
+    existing = voice.get("configs", {}).get(lc.key, {})
+    tracker = options.pitch_tracker or existing.get("pitch_tracker", "fcpe")
+    E = ensure_shared(models_dir, lc, tracker, options.swiftf0_model)
     synth = build_synth(voice_dir, voice, lc, E)
     cfg = lc.as_dict()
     cfg.update(E=E, synth=synth, shared=f"shared/N{lc.N}", phone_frames=lc.F)
+    if tracker == "swiftf0":
+        cfg["pitch_tracker"] = tracker
     voice.setdefault("configs", {})[lc.key] = cfg
     write_voice(voice_dir, voice)
     log(f"DONE: {voice['name']} [{lc.key}]")
@@ -681,6 +736,14 @@ def cmd_import(a):
     sr = config[-1]
     sr = {"32k": 32000, "40k": 40000, "48k": 48000}.get(sr, sr)
     voice_dir = os.path.join(a.models_dir, "voices", name)
+    if a.pitch_tracker == "swiftf0":
+        if os.path.exists(voice_dir):
+            raise ValueError("choose a new voice name or use tracker for an existing voice")
+        from swiftf0_export import ensure
+        lc = LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms)
+        shared = Path(a.models_dir)/"shared"/f"N{lc.N}"
+        shared.mkdir(parents=True, exist_ok=True)
+        ensure(shared, lc.N, a.swiftf0_model)
     os.makedirs(voice_dir, exist_ok=True)
     ext = os.path.splitext(src)[1]
     shutil.copy2(src, os.path.join(voice_dir, "source" + ext))
@@ -696,7 +759,7 @@ def cmd_import(a):
         add_index(voice_dir, voice, os.path.abspath(os.path.expanduser(index_path)))
     else:
         log("  no .index file found next to the model (index can be added later)")
-    build_config(a.models_dir, voice_dir, voice, LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms))
+    build_config(a.models_dir, voice_dir, voice, LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms), a)
 
 
 def cmd_config(a):
@@ -705,7 +768,7 @@ def cmd_config(a):
     if not os.path.exists(vpath):
         raise SystemExit(f"ERROR: voice not found: {a.name}")
     voice = json.load(open(vpath))
-    build_config(a.models_dir, voice_dir, voice, LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms))
+    build_config(a.models_dir, voice_dir, voice, LatencyConfig(a.block_ms, a.extra_ms, a.crossfade_ms), a)
 
 
 def cmd_index(a):
@@ -726,8 +789,10 @@ def main():
     si = sub.add_parser("index")
     si.add_argument("--name", required=True)
     si.add_argument("--index", required=True)
-    for name in ("import", "config"):
+    for name in ("import", "config", "tracker"):
         s = sub.add_parser(name)
+        s.add_argument("--pitch-tracker", choices=("fcpe", "swiftf0"), required=name == "tracker")
+        s.add_argument("--swiftf0-model", help="local pinned Swift-F0 ONNX file")
         s.add_argument("--block-ms", type=int, default=250)
         s.add_argument("--extra-ms", type=int, default=500)
         s.add_argument("--crossfade-ms", type=int, default=100)
@@ -736,17 +801,22 @@ def main():
             s.add_argument("--name")
             s.add_argument("--sid", type=int, default=0)
             s.add_argument("--index", help="faiss .index (default: auto-detect next to the model)")
+        if name == "tracker":
+            s.add_argument("--name", required=True)
+            continue
         s.add_argument("--unsafe-pickle", action="store_true",
                        help="allow .pth files that need full pickle loading (can execute code; only for trusted files)")
         if name != "import":
             s.add_argument("--name", required=True)
     a = p.parse_args()
+    if getattr(a, "swiftf0_model", None) and a.pitch_tracker != "swiftf0":
+        p.error("--swiftf0-model requires --pitch-tracker swiftf0")
     global ALLOW_UNSAFE_PICKLE
     ALLOW_UNSAFE_PICKLE = bool(getattr(a, "unsafe_pickle", False))
     a.models_dir = os.path.abspath(os.path.expanduser(a.models_dir))
     t0 = time.time()
     try:
-        {"import": cmd_import, "config": cmd_config, "index": cmd_index}[a.cmd](a)
+        {"import": cmd_import, "config": cmd_config, "index": cmd_index, "tracker": cmd_tracker}[a.cmd](a)
     except SystemExit:
         raise
     except Exception as e:  # noqa

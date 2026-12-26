@@ -342,6 +342,7 @@ package enum BenchmarkRunner {
         var config = Report.ConfigInfo(compute: compute.rawValue, blockMs: cfg.blockMs, extraMs: cfg.extraMs, crossfadeMs: cfg.crossfadeMs,
                                        inputRate: 16000, outputRate: options.outputRate, pitch: params.pitch,
                                        indexRatio: Double(params.indexRatio), protect: Double(params.protect), gateDB: Double(p.gateDB))
+        config.pitchTracker = loaded.tracker.rawValue
         config.sourceFile = options.sourceURL?.lastPathComponent ?? "synthetic-voice-20s"
         config.realtimePacing = options.realtimePacing
         config.warmupBlocks = options.warmupBlocks

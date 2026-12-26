@@ -21,6 +21,8 @@ package struct LatencyConfig: Codable, Hashable {
     package let E: Int
     package let synth: String
     package let shared: String
+    package let pitchTracker: String?
+    package var tracker: PitchTracker? { PitchTracker(rawValue: pitchTracker ?? "fcpe") }
     /// Present for synth models that take features already upscaled to F frames (index-capable).
     package let phoneFrames: Int?
 
@@ -46,6 +48,7 @@ package struct VoiceInfo: Codable, Hashable {
 }
 
 package struct FcpeMeta: Codable {
+    let kind: String?
     package let f0Min: Double
     package let f0Max: Double
     package let outDims: Int
@@ -120,9 +123,13 @@ package enum ModelLibrary {
             if !fm.fileExists(atPath: dir.appendingPathComponent(cfg.synth).path) {
                 issues.append(trf("%@: нет %@", "\(cfg.key)", "\(cfg.synth)"))
             }
-            if sharedChecked.insert(cfg.shared).inserted {
+            guard let tracker = cfg.tracker else {
+                issues.append(PitchFailure.metadata.localizedDescription)
+                continue
+            }
+            if sharedChecked.insert(cfg.shared + "/" + tracker.rawValue).inserted {
                 let shared = RVCMacPaths.models.appendingPathComponent(cfg.shared)
-                for f in ["embedder.mlpackage", "fcpe.mlpackage", "fcpe.json"] where !fm.fileExists(atPath: shared.appendingPathComponent(f).path) {
+                for f in ["embedder.mlpackage"] + tracker.files where !fm.fileExists(atPath: shared.appendingPathComponent(f).path) {
                     issues.append(trf("%@: нет общей модели %@/%@", "\(cfg.key)", "\(cfg.shared)", "\(f)"))
                 }
             }
@@ -166,7 +173,9 @@ package enum ModelLibrary {
 package final class LoadedVoice {
     package let voice: VoiceInfo
     package let config: LatencyConfig
-    package let fcpe: FcpeMeta
+    package let tracker: PitchTracker
+    let pitchMeta: PitchMetadata
+    package var pitchThreshold: Double { pitchMeta.threshold }
     package let embedder: MLModel
     package let pitchModel: MLModel
     package let synth: MLModel
@@ -180,11 +189,13 @@ package final class LoadedVoice {
         self.voice = voice
         self.config = config
         let shared = RVCMacPaths.models.appendingPathComponent(config.shared)
-        let metaData = try Data(contentsOf: shared.appendingPathComponent("fcpe.json"))
-        fcpe = try ModelLibrary.decoder().decode(FcpeMeta.self, from: metaData)
+        guard let kind = config.tracker else { throw PitchFailure.metadata }
+        tracker = kind
+        let metaData = try Data(contentsOf: shared.appendingPathComponent(kind.files[0]))
+        pitchMeta = try PitchMetadata.read(metaData, tracker: kind, samples: config.N, frames: config.F)
         embedder = try ModelLibrary.load(shared.appendingPathComponent("embedder.mlpackage"), units: units)
-        // FCPE runs in fp32: the Neural Engine is fp16-only, so keep it on GPU/CPU.
-        pitchModel = try ModelLibrary.load(shared.appendingPathComponent("fcpe.mlpackage"),
+        // Both pitch models run in fp32: the Neural Engine is fp16-only, so keep it on GPU/CPU.
+        pitchModel = try ModelLibrary.load(shared.appendingPathComponent(kind.files[1]),
                                            units: units == .cpuOnly ? .cpuOnly : .cpuAndGPU)
         synth = try ModelLibrary.load(ModelLibrary.voiceDir(voice).appendingPathComponent(config.synth), units: units)
         upp = voice.upp ?? voice.sr / 100

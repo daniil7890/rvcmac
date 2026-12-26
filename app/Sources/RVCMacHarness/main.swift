@@ -35,6 +35,7 @@ usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block 
   --pacing realtime|fast          feed blocks in real time or back to back (default realtime; overload mode always uses a virtual clock)
   --f0-trace on|off               private stage audio + F0 manifest instead of timing reports
                                   (default off; on implies one fast run, requires a new --out)
+  --swiftf0-center16 N             trace-only SwiftF0 calibration: -272 (default) or -368
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
   --home DIR                      folder holding models/ (default: searched upward from the current folder)
@@ -53,7 +54,7 @@ struct Options {
         "overload-start", "overload-seconds", "overload-extra-ms",
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
-        "loop-minutes", "home", "out", "f0-trace",
+        "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16",
     ]
 
     init(_ args: [String]) throws {
@@ -320,7 +321,15 @@ func runHarness(_ o: Options) throws {
     } else {
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
     }
-    let trace = tracing ? try F0Trace(directory: outDir) : nil
+    var center16: Int?
+    if o.string("swiftf0-center16") != nil {
+        let value = try o.int("swiftf0-center16")
+        guard tracing, cfg.tracker == .swiftf0, [-272, -368].contains(value) else {
+            throw HarnessError("--swiftf0-center16 requires a SwiftF0 trace and -272 or -368")
+        }
+        center16 = value
+    }
+    let trace = tracing ? try F0Trace(directory: outDir, swiftF0Center16: center16) : nil
 
     let thermalStart = SystemProbe.thermalName()
     let monitor = ResourceMonitor()
@@ -561,6 +570,7 @@ func runHarness(_ o: Options) throws {
     var config = Report.ConfigInfo(compute: compute.rawValue, blockMs: cfg.blockMs, extraMs: cfg.extraMs, crossfadeMs: cfg.crossfadeMs,
                                    inputRate: deviceRate, outputRate: outputRate, pitch: params.pitch,
                                    indexRatio: Double(params.indexRatio), protect: Double(params.protect), gateDB: Double(params.gateDB))
+    config.pitchTracker = loaded.tracker.rawValue
     config.sourceFile = sourceName
     // overload mode feeds blocks on a virtual clock, so no real-time pacing was applied
     config.realtimePacing = realtime && !overloaded

@@ -162,6 +162,33 @@ def constants(first, second):
     return result
 
 
+def profiles(first, second):
+    """Compare two voices with the very same natural tracker and synthesis inputs."""
+    traces = [sc.stages.read_trace(folder) for folder in (first, second)]
+    match = sc.match_inputs(*traces)
+    m, n = [t[0] for t in traces]
+    if (not match['samePitchInputs'] or 'controlHz' in m or 'controlHz' in n
+            or any(m.get(k) != n.get(k) for k in ('pitch', 'tracker', 'threshold', 'holdThreshold', 'center16'))
+            or any(x['rawHz'] != y['rawHz'] or x['shiftedHz'] != y['shiftedHz']
+                   for x, y in zip(m['blocks'], n['blocks']))):
+        raise ValueError('expected identical natural F0, pitch indices and excitation')
+    index = central_indices(m)
+    frame = (np.arange(len(m['blocks']))[:, None]+1)*m['blockF'] - m['regionF'] + index
+    data = [measurements(t, index) for t in traces]
+    target = data[0][0][:, :, 3]
+    raw = np.array([b['rawHz'][m['skip']:] for b in m['blocks']])[:, index]
+    eligible = (frame >= 0) & (target > 0)
+    mask = eligible & (raw >= 65.4) & (raw <= 1046.5) & (target >= 65.4) & (target <= 1046.5)
+    result = dict(tracker=m['tracker'], pitch=m['pitch'], seed=m['seed'],
+                  outside=int((eligible & ~mask).sum()), blocks=len(m['blocks']))
+    for label, (_, sources) in zip(('first', 'second'), data):
+        pair = sources['synth']
+        row = tally(target, pair, mask)
+        row['neither'] = int((mask & (pair[0] == 0) & (pair[1] == 0)).sum())
+        result[label] = row
+    return result
+
+
 def compare(first, second):
     traces = [sc.stages.read_trace(folder) for folder in (first, second)]
     sc.match_inputs(*traces)
@@ -214,10 +241,17 @@ def compare(first, second):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--profiles', action='store_true', help='match two voices at identical natural inputs')
     mode.add_argument('--octave', action='store_true', help='match 0 and +12 for one tracker')
     mode.add_argument('--constant', action='store_true', help='match two fixed frequencies at one shift')
     parser.add_argument('first', type=Path, help='step, natural SwiftF0 or unshifted')
     parser.add_argument('second', type=Path, help='glide, natural FCPE or +12')
     args = parser.parse_args()
-    operation = octave if args.octave else constants if args.constant else compare
+    operation = compare
+    if args.profiles:
+        operation = profiles
+    elif args.octave:
+        operation = octave
+    elif args.constant:
+        operation = constants
     print(json.dumps(operation(args.first, args.second), allow_nan=False, indent=2))

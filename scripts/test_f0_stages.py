@@ -353,6 +353,34 @@ class TestPitchWindows(unittest.TestCase):
         self.assertEqual(row['wide'], dict(detected=2, errors=1, sharedErrors=0))
         self.assertEqual(row['local'], dict(detected=2, errors=1, sharedErrors=1))
 
+    def test_profiles_count_misses_on_the_same_requested_cells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp)/'first', Path(tmp)/'second'
+            for folder in (a, b):
+                folder.mkdir()
+                m = fixture(folder, synth_hz=440 if folder == a else 0)
+                m.update(protect=.5, nsfPhase='reset', compute='cpu', inputRate=16000,
+                         indexRatio=0, gateDB=-60, gateHysteresisDB=6, gateHoldMs=200, warmup=10)
+                for block in m['blocks']:
+                    block.update(phoneSHA256='a'*64, noiseSHA256='b'*64, sineSHA256='c'*64, gain=1)
+                (folder/'manifest.json').write_text(json.dumps(m))
+            result = self.win.profiles(a, b)
+            self.assertEqual(result['first']['voiced'], result['second']['voiced'])
+            self.assertEqual(result['first']['wide']['detected'], result['first']['voiced'])
+            self.assertEqual(result['second']['neither'], result['first']['voiced'])
+            self.assertGreater(result['second']['neither'], 0)
+            for field in ('sineSHA256', 'phoneSHA256', 'noiseSHA256'):
+                before = m['blocks'][0][field]
+                m['blocks'][0][field] = 'd'*64
+                (b/'manifest.json').write_text(json.dumps(m))
+                with self.assertRaises(ValueError):
+                    self.win.profiles(a, b)
+                m['blocks'][0][field] = before
+            m['blocks'][1]['rawHz'][7] = 330
+            (b/'manifest.json').write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, 'identical natural'):
+                self.win.profiles(a, b)
+
     def test_octave_distinguishes_silence_from_a_missing_peak(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = Path(tmp)/'base', Path(tmp)/'high'

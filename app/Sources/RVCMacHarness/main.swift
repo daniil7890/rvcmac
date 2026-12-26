@@ -41,6 +41,7 @@ usage: rvcmac-harness --check-audio-devices   read-only HAL format check, no cap
   --swiftf0-hold-threshold X      trace-only sustain threshold (0 < X <= onset, default onset)
   --synth-f0-hz HZ                trace-only base before shift (65...520 Hz, --protect 0.5)
   --synth-pattern NAME            constant (default), step, glide or gap with --synth-f0-hz
+  --synth-inputs on|off           private tensor replay for fixed-frequency traces only (default off)
   --nsf-phase reset|carry         trace-only phase experiment (default reset)
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
@@ -61,7 +62,7 @@ struct Options {
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
         "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16", "swiftf0-threshold", "swiftf0-hold-threshold", "nsf-phase",
-        "synth-f0-hz", "synth-pattern",
+        "synth-f0-hz", "synth-pattern", "synth-inputs",
     ]
 
     init(_ args: [String]) throws {
@@ -243,6 +244,12 @@ func runHarness(_ o: Options) throws {
     let mode = o.string("f0-trace") ?? "off"
     guard ["on", "off"].contains(mode) else { throw HarnessError("--f0-trace expects on or off") }
     let tracing = mode == "on"
+    let inputs = o.string("synth-inputs") ?? "off"
+    guard ["on", "off"].contains(inputs),
+          inputs == "off" || (tracing && o.string("synth-f0-hz") != nil &&
+                              (o.string("synth-pattern") ?? "constant") == "constant") else {
+        throw HarnessError("--synth-inputs expects off, or on with --f0-trace on and constant --synth-f0-hz")
+    }
     if tracing {
         guard o.string("out") != nil, o.string("loop-minutes") == nil,
               o.string("overload-extra-ms") == nil, o.string("bypass-at") == nil,
@@ -379,7 +386,7 @@ func runHarness(_ o: Options) throws {
     }
     let trace = tracing ? try F0Trace(directory: outDir, swiftF0Center16: center16,
                                       threshold: threshold, holdThreshold: holdThreshold, carryPhase: phase == "carry",
-                                      controlHz: controlHz, pattern: pattern) : nil
+                                      controlHz: controlHz, pattern: pattern, saveInputs: inputs == "on") : nil
 
     let thermalStart = SystemProbe.thermalName()
     let monitor = ResourceMonitor()
@@ -569,6 +576,7 @@ func runHarness(_ o: Options) throws {
         try trace.finish(pipeline, seed: seed, params: params, compute: computeArg,
                          inputRate: deviceRate, warmup: warmup,
                          commit: gitCommit(in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)))
+        if inputs == "on" { print("Private synthesis inputs included. Keep this folder local.") }
         print("F0 trace: \(recorded) blocks, private audio included. Timing metrics disabled.")
         return
     }

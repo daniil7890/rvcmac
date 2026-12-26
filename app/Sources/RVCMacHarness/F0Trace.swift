@@ -17,6 +17,11 @@ final class F0Trace {
         let phoneSHA256, noiseSHA256, sineSHA256: String
     }
 
+    struct TensorLayout: Encodable {
+        let version = 1
+        let phoneChannels, noiseChannels, noiseFrames: Int
+    }
+
     struct Manifest: Encodable {
         let schema = 1
         let tracker: String
@@ -34,16 +39,18 @@ final class F0Trace {
         let nsfPhase: String
         let controlHz: Float?
         let controlPattern: String?
+        let synthInputs: TensorLayout?
         let blocks: [FrameBlock]
     }
 
     let probe: F0Probe
     private let directory: URL
     private let file: FileHandle
+    private let inputs: FileHandle?
     private var blocks: [FrameBlock] = []
 
     init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, carryPhase: Bool,
-         controlHz: Float?, pattern: F0Probe.Pattern) throws {
+         controlHz: Float?, pattern: F0Probe.Pattern, saveInputs: Bool) throws {
         probe = F0Probe(swiftF0Center16: swiftF0Center16, swiftF0Threshold: threshold,
                         swiftF0HoldThreshold: holdThreshold, carryNSFPhase: carryPhase, controlHz: controlHz, pattern: pattern)
         self.directory = directory
@@ -54,6 +61,14 @@ final class F0Trace {
         let url = directory.appendingPathComponent("audio.f32")
         try Data().write(to: url, options: .withoutOverwriting)
         file = try FileHandle(forWritingTo: url)
+        if saveInputs {
+            let path = directory.appendingPathComponent("inputs.f32")
+            try Data().write(to: path, options: .withoutOverwriting)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+            inputs = try FileHandle(forWritingTo: path)
+        } else {
+            inputs = nil
+        }
     }
 
     func append(_ pipeline: VoicePipeline, input: UnsafeBufferPointer<Float>,
@@ -68,20 +83,22 @@ final class F0Trace {
             throw HarnessError("invalid or discontinuous F0 trace at block \(blocks.count)")
         }
 
-        // Contiguous Float32 inputs allocated by ModelState. Fingerprints stay
-        // inside the private trace. No tensors, source paths or model identifiers.
-        func digest(_ array: MLMultiArray) -> String {
-            let bytes = UnsafeRawBufferPointer(start: array.dataPointer,
-                                               count: array.count * MemoryLayout<Float>.stride)
-            return SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+        // Hash exactly the bytes used for optional private replay. The Int32
+        // pitch tensor is already stored losslessly as FrameBlock.coarse.
+        func digest(_ array: MLMultiArray) throws -> String {
+            let data = Data(bytes: array.dataPointer, count: array.count * MemoryLayout<Float>.stride)
+            try inputs?.write(contentsOf: data)
+            return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
         let state = pipeline.state
+        let phone = try digest(state.phoneArray)
+        let noise = try digest(state.noiseArray)
+        let sine = try digest(state.sineArray)
         blocks.append(FrameBlock(start16: blocks.count * pipeline.block16, offset: pipeline.lastOffset,
                                  gated: flags.contains(.gated), gain: gain, rawHz: probe.decodedHz,
                                  shiftedHz: probe.shiftedHz, confidence: probe.confidence,
                                  coarse: probe.coarse, phase: probe.phase,
-                                 phoneSHA256: digest(state.phoneArray), noiseSHA256: digest(state.noiseArray),
-                                 sineSHA256: digest(state.sineArray)))
+                                 phoneSHA256: phone, noiseSHA256: noise, sineSHA256: sine))
         // Little-endian Float32 on supported Macs. One write per block.
         var data = Data(buffer: input)
         for samples in [pipeline.state.audio, probe.segment, probe.mixed] {
@@ -93,6 +110,7 @@ final class F0Trace {
     func finish(_ pipeline: VoicePipeline, seed: UInt64, params: EngineParams, compute: String,
                 inputRate: Double, warmup: Int, commit: String) throws {
         try file.close()
+        try inputs?.close()
         let cfg = pipeline.cfg
         let model = pipeline.state.model
         let manifest = Manifest(tracker: model.tracker.rawValue, center16: probe.swiftF0Center16 ?? -272,
@@ -108,6 +126,9 @@ final class F0Trace {
                                 nsfPhase: probe.carryNSFPhase ? "carry" : "reset",
                                 controlHz: probe.controlHz,
                                 controlPattern: probe.controlHz == nil ? nil : probe.pattern.rawValue,
+                                synthInputs: inputs == nil ? nil : TensorLayout(
+                                    phoneChannels: model.voice.embChannels, noiseChannels: model.interChannels,
+                                    noiseFrames: cfg.F - cfg.flowHead),
                                 blocks: blocks)
         try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("manifest.json"),
                                                  options: .atomic)

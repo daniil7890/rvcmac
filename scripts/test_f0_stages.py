@@ -79,6 +79,25 @@ class TestF0Stages(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     stages.analyze(self.folder)
 
+    def test_trace_phase_matches_declared_mode_and_block_advance(self):
+        m = fixture(self.folder)
+        manifest = self.folder/'manifest.json'
+        m['blocks'][0]['phase'][10] = 0.25
+        m['blocks'][0]['phase'][-1] = 0.75
+        m['blocks'][1]['phase'][0] = 0.25
+        for mode in ('reset', 'other', 'carry'):
+            m['nsfPhase'] = mode
+            manifest.write_text(json.dumps(m))
+            if mode == 'carry':
+                stages.read_trace(self.folder)
+            else:
+                with self.assertRaises(ValueError):
+                    stages.read_trace(self.folder)
+        m['blocks'][1]['phase'][0] = 0.75
+        manifest.write_text(json.dumps(m))
+        with self.assertRaises(ValueError):
+            stages.read_trace(self.folder)
+
     def test_truncated_audio_is_rejected(self):
         fixture(self.folder)
         (self.folder/'audio.f32').write_bytes(b'')
@@ -102,6 +121,43 @@ class TestPitchPairs(unittest.TestCase):
         self.assertEqual(result["ownPairs"], [27, 26])
         self.assertEqual(result["sharedPairs"], 23)
         self.assertEqual([x["gt100"] for x in result["metrics"]], [0, 1])
+
+    def test_shared_mask_for_three_candidates_preserves_individual_coverage(self):
+        ref = (np.full(30, 200.), np.ones(30, bool))
+        outputs = [(np.full(30, 400.), np.ones(30, bool)) for _ in range(3)]
+        for i, (hz, voiced) in enumerate(outputs):
+            voiced[i] = False
+            hz[10+i] = np.nan
+        result = self.compare.paired(ref, outputs, 2, 0)
+        self.assertEqual(result["ownPairs"], [28, 28, 28])
+        self.assertEqual(result["sharedPairs"], 24)
+        self.assertEqual([x["matched"] for x in result["voicing"]], [28]*3)
+        self.assertEqual([x["gt100"] for x in result["metrics"]], [0]*3)
+        self.assertTrue(ref[1].all())
+
+    def test_edges_and_extra_voicing_exclude_adjacent_frames(self):
+        reference = np.zeros(30, bool)
+        reference[1:7] = True
+        reference[19:24] = True  # too short for edge counts
+        measured = reference.copy()
+        measured[[1, 5, 6]] = False
+        measured[[11, 12, 14]] = True
+        result = self.compare.voicing_counts(reference, measured)
+        self.assertEqual(result, dict(reference=11, detected=11, matched=8,
+                                      onset=3, onsetMissed=1, offset=3, offsetMissed=2,
+                                      unvoicedInterior=2, extraVoiced=1))
+
+    def test_cropped_edges_and_short_windows(self):
+        result = self.compare.voicing_counts([True]*8, [False]*8)
+        self.assertEqual((result["onset"], result["offset"], result["unvoicedInterior"]), (0, 0, 0))
+        with self.assertRaises(ValueError):
+            self.compare.voicing_counts([True], [])
+
+    def test_strict_threshold_excludes_exact_semitone(self):
+        ref = (np.full(30, 200.), np.ones(30, bool))
+        outputs = [(ref[0] * 2**(cents/1200), ref[1]) for cents in (100, -100, 110)]
+        result = self.compare.paired(ref, outputs, 1, 0)
+        self.assertEqual([x["gt100Strict"] for x in result["metrics"]], [0, 0, 1])
 
     def test_too_few_pairs_give_no_verdict(self):
         x = (np.full(15, 220.), np.ones(15, bool))

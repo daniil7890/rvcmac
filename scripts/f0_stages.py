@@ -65,6 +65,10 @@ def read_trace(folder):
     if (min(b, rate, out) <= 0 or rate % 100 or out % 100 or region < b or skip < 0
             or not 0 <= m['fadeSamples'] <= b*out//100 or not -24 <= m['pitch'] <= 24):
         raise ValueError('invalid geometry or pitch outside ±24')
+    phase_mode = m.get('nsfPhase', 'reset')
+    if phase_mode not in ('reset', 'carry'):
+        raise ValueError('unknown NSF phase mode')
+    expected_phase = 0
     for i, block in enumerate(m['blocks']):
         if (block['start16'] != i*b*160 or block['offset'] < 0 or
                 block['offset'] + m['fadeSamples'] > (region-b)*out//100):
@@ -74,6 +78,10 @@ def read_trace(folder):
             count = region + 1 if field == 'phase' else skip + region
             if len(values) != count or not np.isfinite(values).all():
                 raise ValueError('invalid frame data: ' + field)
+        if block['phase'][0] != expected_phase:
+            raise ValueError('NSF phase does not match block advance')
+        if phase_mode == 'carry':
+            expected_phase = block['phase'][b]
     sizes = [b*160, region*rate//100, region*out//100, b*out//100]
     n = len(m['blocks'])
     if (folder/'audio.f32').stat().st_size != n * sum(sizes) * 4:

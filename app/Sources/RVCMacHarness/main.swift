@@ -36,6 +36,8 @@ usage: rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block 
   --f0-trace on|off               private stage audio + F0 manifest instead of timing reports
                                   (default off; on implies one fast run, requires a new --out)
   --swiftf0-center16 N             trace-only SwiftF0 calibration: -272 (default) or -368
+  --swiftf0-threshold X           trace-only SwiftF0 confidence threshold (0 < X <= 1)
+  --nsf-phase reset|carry         trace-only phase experiment (default reset)
   --seed N                        noise seed (default 1)
   --loop-minutes M                loop the input for M minutes in one run, no WAV (long runs)
   --home DIR                      folder holding models/ (default: searched upward from the current folder)
@@ -54,7 +56,7 @@ struct Options {
         "overload-start", "overload-seconds", "overload-extra-ms",
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
-        "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16",
+        "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16", "swiftf0-threshold", "nsf-phase",
     ]
 
     init(_ args: [String]) throws {
@@ -329,7 +331,22 @@ func runHarness(_ o: Options) throws {
         }
         center16 = value
     }
-    let trace = tracing ? try F0Trace(directory: outDir, swiftF0Center16: center16) : nil
+    var threshold: Float?
+    if o.string("swiftf0-threshold") != nil {
+        guard tracing, cfg.tracker == .swiftf0,
+              let value = F0Probe.validThreshold(try o.double("swiftf0-threshold", 0)) else {
+            throw HarnessError("--swiftf0-threshold requires a SwiftF0 trace and 0 < X <= 1")
+        }
+        threshold = value
+    }
+    let phase = o.string("nsf-phase") ?? "reset"
+    if o.string("nsf-phase") != nil {
+        guard tracing, ["reset", "carry"].contains(phase), center16 == nil, threshold == nil else {
+            throw HarnessError("--nsf-phase requires a trace with default tracker calibration and reset or carry")
+        }
+    }
+    let trace = tracing ? try F0Trace(directory: outDir, swiftF0Center16: center16,
+                                      threshold: threshold, carryPhase: phase == "carry") : nil
 
     let thermalStart = SystemProbe.thermalName()
     let monitor = ResourceMonitor()

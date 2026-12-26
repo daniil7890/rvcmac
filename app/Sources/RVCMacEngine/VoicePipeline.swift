@@ -168,6 +168,7 @@ package final class VoicePipeline {
     package func resetForHarness(seed: UInt64) {
         reset()
         for i in 0..<f0.count { f0[i] = 0 }
+        f0Probe?.phase = []
         rng = Gaussian(seed: seed)
         lastOffset = 0
         switched = false
@@ -252,7 +253,7 @@ package final class VoicePipeline {
         // 2. Pitch tracker -> f0 per 10 ms frame
         t = nowNs()
         let pitchOut = try model.pitchModel.prediction(from: s.audioInput)
-        f0Probe?.begin(frames: cfg.F)
+        f0Probe?.begin(frames: cfg.F, advance: cfg.blockF)
         switch model.pitchMeta {
         case .fcpe(let meta):
             guard let latent = pitchOut.featureValue(for: "latent")?.multiArrayValue,
@@ -291,7 +292,7 @@ package final class VoicePipeline {
         let upp = model.upp
         let sr = Double(model.voice.sr)
         let sinePtr = s.sineArray.dataPointer.assumingMemoryBound(to: Float.self)
-        var phase = 0.0
+        var phase = f0Probe?.phase.first ?? 0.0
         for i in 0..<cfg.R {
             let f = Double(f0[cfg.skip + i])
             let voiced = f > 0

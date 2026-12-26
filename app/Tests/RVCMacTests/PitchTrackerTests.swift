@@ -58,6 +58,33 @@ final class PitchTrackerTests: XCTestCase {
         XCTAssertTrue(silent.allSatisfy { $0 == 0 })
     }
 
+    func testTraceThresholdValidation() {
+        for x: Double in [0, -0.1, 1.nextUp, .nan, .infinity, -.infinity, .leastNonzeroMagnitude] {
+            XCTAssertNil(F0Probe.validThreshold(x))
+        }
+        XCTAssertEqual(F0Probe.validThreshold(0.2), 0.2)
+        XCTAssertEqual(F0Probe.validThreshold(1), 1)
+    }
+
+    func testTraceThresholdIsInclusiveAndPreservesSilenceGuard() throws {
+        let probe = F0Probe(swiftF0Threshold: 0.2)
+        let pitch = [Float](repeating: 220, count: 5)
+        for level: Float in [0, 0.1] {
+            probe.begin(frames: 8)
+            var confidence: [Float] = [0.2, 0.19, 0.3, 0.3, 0.3]
+            var out = [Float](repeating: .nan, count: 8)
+            try SwiftF0Decoder.decode(audio: [Float](repeating: level, count: 1280),
+                                      pitch: pitch, confidence: &confidence, output: &out,
+                                      meta: metadata(), probe: probe)
+            XCTAssertEqual(out[0], level == 0 ? 0 : 220, accuracy: 0.001)
+            XCTAssertEqual(out[3], 0)
+            XCTAssertEqual(probe.confidence[3], level == 0 ? 0 : 0.19)
+            if level == 0 { XCTAssertTrue(out.allSatisfy { $0 == 0 }) }
+        }
+        let normal = try decode(pitch, confidence: [0.2, 0.19, 0.3, 0.3, 0.3])
+        XCTAssertTrue(normal.allSatisfy { $0 == 0 })
+    }
+
     func testInvalidDataCannotReachLogarithm() {
         let ok: [Float] = [1, 1, 1, 1, 1]
         for x: Float in [0, -1, .nan, .infinity] {

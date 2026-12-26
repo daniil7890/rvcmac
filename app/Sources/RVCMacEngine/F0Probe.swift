@@ -14,13 +14,26 @@ package final class F0Probe {
     /// Offline calibration only. Never used by the app or timed runs.
     package let swiftF0Center16: Int?
 
-    package init(swiftF0Center16: Int? = nil) {
+    package let swiftF0Threshold: Float?
+    package let carryNSFPhase: Bool
+
+    package static func validThreshold(_ value: Double) -> Float? {
+        let f = Float(value)
+        return value <= 1 && f > 0 ? f : nil
+    }
+
+    package init(swiftF0Center16: Int? = nil, swiftF0Threshold: Float? = nil, carryNSFPhase: Bool = false) {
+        self.carryNSFPhase = carryNSFPhase
+        self.swiftF0Threshold = swiftF0Threshold
         self.swiftF0Center16 = swiftF0Center16
     }
 
-    func begin(frames: Int) {
+    func begin(frames: Int, advance: Int = 0) {
         confidence = [Float](repeating: 0, count: frames)
-        phase = [0]
+        // The next overlapping segment begins B frames into the previous
+        // segment, before its crossfade and search tail.
+        let start = carryNSFPhase && advance > 0 && phase.indices.contains(advance) ? phase[advance] : 0
+        phase = [start]
         mixed = []
     }
 

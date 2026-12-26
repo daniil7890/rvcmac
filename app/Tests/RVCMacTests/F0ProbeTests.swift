@@ -24,6 +24,19 @@ final class F0ProbeTests: XCTestCase {
         XCTAssertEqual(probe.segment, [0.3, 0.7, 0.8])
     }
 
+    func testPhaseCarryUsesBlockAdvanceAndIgnoresOverlapTail() {
+        for carry in [false, true] {
+            let probe = F0Probe(carryNSFPhase: carry)
+            probe.begin(frames: 8, advance: 2)
+            XCTAssertEqual(probe.phase, [0])
+            probe.phase += [0.2, 0.45, 0.6, 0.9]
+            probe.begin(frames: 8, advance: 2)
+            XCTAssertEqual(probe.phase, [carry ? 0.45 : 0])
+            probe.begin(frames: 8, advance: 2)
+            XCTAssertEqual(probe.phase, [0])
+        }
+    }
+
     func testNewBlockInvalidatesPreviousMixAndStartsNewPhaseTrace() {
         let probe = F0Probe()
         probe.begin(frames: 3)

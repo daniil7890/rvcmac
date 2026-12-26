@@ -73,7 +73,8 @@ enum SwiftF0Decoder {
         try meta.validate(samples: audio.count)
         guard pitch.count == meta.frames, confidence.count == meta.frames,
               output.count == audio.count / 160 else { throw PitchFailure.output }
-        let threshold = Float(meta.threshold)
+        let threshold = probe?.swiftF0Threshold ?? Float(meta.threshold)
+        guard threshold > 0, threshold <= 1 else { throw PitchFailure.metadata }
         try audio.withUnsafeBufferPointer { samples in
             for i in pitch.indices {
                 guard pitch[i].isFinite, pitch[i] > 0, confidence[i].isFinite,

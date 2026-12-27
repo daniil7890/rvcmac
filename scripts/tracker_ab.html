@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>RVCMac · Слепое сравнение</title>
+<style>
+:root { color-scheme:light dark; font:16px/1.5 system-ui,sans-serif; --blue:#1866dd }
+body { margin:0 auto; padding:6vh 5vw; max-width:42rem; background:Canvas; color:CanvasText }
+header,nav,.track {display:flex;align-items:center;justify-content:space-between;gap:12px}
+header {font-weight:600} h1 {font-size:clamp(24px,5vw,34px);line-height:1.15;letter-spacing:-.03em}
+progress {accent-color:var(--blue);width:100%;height:8px;margin:12px 0}
+.track,fieldset {padding:16px;border:1px solid #8886;border-radius:16px;margin:12px 0}
+.track strong {font-size:22px;width:1.4em} audio {width:100%;min-width:0}
+fieldset {display:flex;gap:8px;flex-wrap:wrap} legend {font-weight:600;padding:0 6px}
+button,label {cursor:pointer;border:none;border-radius:11px;background:#8882;color:inherit;padding:12px 16px;font:inherit}
+input {accent-color:var(--blue)} label:has(:checked),button.primary {background:var(--blue);color:white}
+button:disabled,fieldset:disabled label {opacity:.55;cursor:default}
+summary {cursor:pointer} small {opacity:.8} [hidden]{display:none}
+#result {font-weight:600;white-space:pre-line} #error {color:light-dark(#a32323,#ffabab)}
+</style>
+<main>
+<header><span>RVCMac · Слепое сравнение</span><span id="counter"></span></header>
+<progress id="progress" value="0" max="__COUNT__"></progress>
+<section id="trial">
+<details id="restore"><summary>Уже есть сохранённые ответы?</summary>
+<p>Выберите файл ответов этой сессии, чтобы открыть итог без повторного прослушивания.</p>
+<input type="file" id="resume" accept=".json" aria-label="Загрузить ответы">
+</details>
+<h1>Где голос звучит естественнее?</h1>
+<p>Прослушайте оба варианта до конца. Обратите внимание на срывы высоты, хрип и разборчивость. Сохраняйте одну громкость. В некоторых парах звук одинаковый.</p>
+<div class="track"><strong>A</strong><audio id="A" controls preload="metadata" aria-label="Вариант A"></audio></div>
+<div class="track"><strong>B</strong><audio id="B" controls preload="metadata" aria-label="Вариант B"></audio></div>
+<fieldset id="choices" disabled><legend>Ваш выбор</legend>
+<label><input name="vote" type="radio" value="A"> A</label>
+<label><input name="vote" type="radio" value="B"> B</label>
+<label><input name="vote" type="radio" value="tie"> Не слышу разницы</label>
+<label><input name="vote" type="radio" value="skip"> Не могу оценить</label>
+</fieldset>
+<nav><button id="back">Назад</button><button class="primary" id="next" disabled>Далее</button></nav>
+<p><small>Звук остаётся на Mac. До завершения ответы хранятся только в этой вкладке. Не обновляйте страницу.</small></p>
+</section>
+<section id="finish" hidden>
+<h1>Все пары оценены</h1>
+<button id="save" class="primary">Сохранить ответы</button>
+<p>Чтобы узнать результат, выберите файл <b>key.json</b> из папки уровнем выше. Он откроется локально. После раскрытия ключа оценки менять нельзя.</p>
+<input type="file" id="unlock" accept=".json" aria-label="Выбрать ключ">
+<p id="result" aria-live="polite"></p>
+</section>
+<p id="error" role="alert"></p>
+</main>
+<script>
+'use strict';
+const session = '__SESSION__', count = __COUNT__;
+const el = id => document.getElementById(id);
+const tracks = ['A','B'].map(el);
+const votes = Array(count).fill(null), heard = votes.map(() => new Set());
+let index = 0;
+function score(key, answers) {
+  if (key?.session !== session || !Array.isArray(key.trials) || key.trials.length !== count ||
+      answers.length !== count) throw Error('Ключ от другой сессии.');
+  const result = {fcpe:0,swiftf0:0,tie:0,skip:0,controls:0,same:0};
+  key.trials.forEach(({fcpe}, i) => {
+    const v = answers[i];
+    if (!['A','B','tie','skip'].includes(v) || !['A','B','control'].includes(fcpe))
+      throw Error('Некорректная пара.');
+    if (fcpe === 'control') {
+      result.controls++;
+      if (v === 'tie') result.same++;
+    } else if (v === 'tie' || v === 'skip') result[v]++;
+    else result[v === fcpe ? 'fcpe' : 'swiftf0']++;
+  });
+  return result;
+}
+function update() {
+  el('choices').disabled = heard[index].size < 2;
+  el('next').disabled = !votes[index] || el('choices').disabled;
+  el('progress').value = votes.filter(Boolean).length;
+}
+function show() {
+  el('error').textContent = '';
+  el('counter').textContent = 'Пара '+(index+1)+' из '+count;
+  el('back').disabled = index === 0;
+  el('next').textContent = index === count-1 ? 'Завершить' : 'Далее';
+  for (const audio of tracks) {
+    audio.pause();
+    audio.src = (index+1)+'-'+audio.id+'.wav';
+  }
+  for (const input of document.querySelectorAll('input[name=vote]')) input.checked = votes[index] === input.value;
+  update();
+}
+for (const audio of tracks) {
+  audio.onplay = () => tracks.forEach(other => { if (other !== audio) other.pause(); });
+  audio.onended = () => { heard[index].add(audio.id); update(); };
+  audio.onerror = () => { el('error').textContent = 'Ошибка чтения WAV. Откройте страницу рядом со всеми файлами пар.'; };
+}
+el('choices').onchange = e => { votes[index] = e.target.value; update(); };
+el('back').onclick = () => { if (index > 0) { index--; show(); } };
+el('next').onclick = () => {
+  if (el('next').disabled) return;
+  if (index < count-1) { index++; show(); return; }
+  finish();
+};
+function finish() {
+  tracks.forEach(audio => audio.pause());
+  el('progress').value = count;
+  el('trial').hidden = true;
+  el('finish').hidden = false;
+  el('counter').textContent = 'Готово';
+  el('error').textContent = '';
+}
+el('resume').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 65536) throw Error();
+    const data = JSON.parse(await file.text());
+    if (data.session !== session || !Array.isArray(data.votes) || data.votes.length !== count ||
+        data.votes.some(x => !['A','B','tie','skip'].includes(x))) throw Error();
+    votes.splice(0, count, ...data.votes);
+    finish();
+  } catch {
+    el('error').textContent = 'Нужны полные ответы именно из этой сессии.';
+  }
+};
+el('save').onclick = () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify({session,votes})], {type:'application/json'}));
+  link.download = 'answers-'+session+'.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+};
+el('unlock').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file || votes.includes(null)) return;
+  try {
+    if (file.size > 65536) throw Error();
+    const r = score(JSON.parse(await file.text()), votes);
+    el('result').textContent = 'SwiftF0 — '+r.swiftf0+'   ·   FCPE — '+r.fcpe+
+      '\nБез разницы — '+r.tie+'   ·   Пропущено — '+r.skip+
+      '\nОдинаковые пары, отмеченные как одинаковые — '+r.same+' из '+r.controls;
+    el('error').textContent = '';
+    el('unlock').disabled = true;
+  } catch {
+    el('error').textContent = 'Проверьте ключ. Нужен key.json именно из этой сессии.';
+  }
+};
+show();
+</script>
+</html>

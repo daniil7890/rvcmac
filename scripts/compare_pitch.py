@@ -138,6 +138,7 @@ def compare(first, second, source, lag_ms, also=(), include_pre_sola=False):
         result["preSola"] = pre_sola(stages, traces)
     result["trackers"] = [t[0]["tracker"] for t in traces]
     result["nsfPhase"] = [t[0].get("nsfPhase", "reset") for t in traces]
+    result["periodicRecovery"] = [t[0].get("periodicRecovery", False) for t in traces]
     result["thresholds"] = [t[0]["threshold"] for t in traces]
     result["holdThresholds"] = [t[0].get("holdThreshold", t[0]["threshold"])
                                 if t[0]["tracker"] == "swiftf0" else None for t in traces]

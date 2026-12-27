@@ -67,7 +67,7 @@ class TrackerABTests(unittest.TestCase):
         path = self.b/'manifest.json'
         original = path.read_text()
         for field, value in [('pitch',0),('commit','unknown'),('tracker','fcpe'),('indexRatio',.1),
-                             ('center16',-368),('phoneSHA256','f'*64),('noiseSHA256','e'*64)]:
+                             ('center16',-368),('periodicRecovery',True),('phoneSHA256','f'*64),('noiseSHA256','e'*64)]:
             with self.subTest(field=field):
                 m = json.loads(original)
                 target = m['blocks'][0] if field.endswith('SHA256') else m

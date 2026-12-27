@@ -31,7 +31,7 @@ def read_pair(first, second):
     if (not re.fullmatch(r"[a-f0-9]{7,40}", a.get("commit", ""))
             or a["commit"] != b.get("commit") or a["pitch"] != b["pitch"]):
         raise ValueError('different revision or pitch shift')
-    if any('controlHz' in m or 'holdThreshold' in m or m['center16'] != -272
+    if any('controlHz' in m or 'holdThreshold' in m or 'periodicRecovery' in m or m['center16'] != -272
            or m['nsfPhase'] != 'reset' or m['indexRatio'] != 0 or m['protect'] != 0.5
            for m in (a, b)):
         raise ValueError('expected natural F0, stock grid, phase reset, index 0 and protect 0.5')

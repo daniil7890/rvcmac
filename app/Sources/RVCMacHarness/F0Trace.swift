@@ -36,6 +36,7 @@ final class F0Trace {
         let pitch, modelRate, outputRate, blockF, skip, regionF, fadeSamples: Int
         let threshold: Double
         let holdThreshold: Double?
+        let periodicRecovery: Bool?
         let nsfPhase: String
         let controlHz: Float?
         let controlPattern: String?
@@ -49,10 +50,12 @@ final class F0Trace {
     private let inputs: FileHandle?
     private var blocks: [FrameBlock] = []
 
-    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, carryPhase: Bool,
+    init(directory: URL, swiftF0Center16: Int?, threshold: Float?, holdThreshold: Float?, periodicRecovery: Bool,
+         carryPhase: Bool,
          controlHz: Float?, pattern: F0Probe.Pattern, saveInputs: Bool) throws {
         probe = F0Probe(swiftF0Center16: swiftF0Center16, swiftF0Threshold: threshold,
-                        swiftF0HoldThreshold: holdThreshold, carryNSFPhase: carryPhase, controlHz: controlHz, pattern: pattern)
+                        swiftF0HoldThreshold: holdThreshold, periodicRecovery: periodicRecovery,
+                        carryNSFPhase: carryPhase, controlHz: controlHz, pattern: pattern)
         self.directory = directory
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -123,6 +126,7 @@ final class F0Trace {
                                 regionF: cfg.R, fadeSamples: pipeline.cf,
                                 threshold: probe.swiftF0Threshold.map(Double.init) ?? model.pitchThreshold,
                                 holdThreshold: probe.swiftF0HoldThreshold.map(Double.init),
+                                periodicRecovery: probe.periodicRecovery ? true : nil,
                                 nsfPhase: probe.carryNSFPhase ? "carry" : "reset",
                                 controlHz: probe.controlHz,
                                 controlPattern: probe.controlHz == nil ? nil : probe.pattern.rawValue,

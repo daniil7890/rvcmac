@@ -122,6 +122,63 @@ final class PitchTrackerTests: XCTestCase {
         }
     }
 
+    private func tone(_ hz: Double, level: Double = 0.1, dc: Double = 0) -> [Float] {
+        (0..<1280).map { Float(dc + level * sin(2 * Double.pi * hz * Double($0) / 16000)) }
+    }
+
+    func testPeriodicEvidenceUsesCompleteCenteredWindowAndRejectsDC() {
+        let signal = tone(250, dc: 0.2)
+        for t in [320, 512, 960] {
+            XCTAssertTrue(SwiftF0Decoder.periodic(signal, center: t, pitch: 250))
+        }
+        for t in [319, 961] {
+            XCTAssertFalse(SwiftF0Decoder.periodic(signal, center: t, pitch: 250))
+        }
+        for hz: Float in [0, .nan, .infinity, 65, 125, 500, 1047] {
+            XCTAssertFalse(SwiftF0Decoder.periodic(signal, center: 512, pitch: hz))
+        }
+        for x in [tone(250, level: 0.0001, dc: 0.2), tone(0, dc: 0.2)] {
+            XCTAssertFalse(SwiftF0Decoder.periodic(x, center: 512, pitch: 250))
+        }
+    }
+
+    func testRecoveryDoesNotReinterpolateAnyAcceptedFrame() throws {
+        let signal = tone(250), pitch: [Float] = [190, 210, 250, 270, 280]
+        let scores: [Float] = [1, 0.5, 0.2, 0.9, 0.9]
+        let base = try decode(pitch, confidence: scores, audio: signal)
+        let probe = F0Probe(periodicRecovery: true)
+        let recovered = try decode(pitch, confidence: scores, audio: signal, probe: probe)
+        XCTAssertEqual(base[5], 0)
+        XCTAssertEqual(recovered[5], 250)
+        XCTAssertEqual(probe.confidence[5], 0.2)
+        for i in base.indices where i != 5 {
+            XCTAssertEqual(base[i], recovered[i])
+        }
+    }
+
+    func testRecoveryCannotCreatePitchFromSilenceWeakScoresOrWrongPeriod() throws {
+        let pitch = [Float](repeating: 250, count: 5)
+        for (samples, score) in [(tone(0), Float(0.35)), (tone(250), Float(0.2).nextDown),
+                                 (tone(500), 0.4), (tone(125), 0.4)] {
+            let weak = try decode(pitch, confidence: [Float](repeating: score, count: 5),
+                                  audio: samples, probe: F0Probe(periodicRecovery: true))
+            XCTAssertTrue(weak.allSatisfy { $0 == 0 })
+        }
+    }
+
+    func testRecoveryRejectsOtherExperiments() {
+        let probes = [
+            F0Probe(swiftF0Center16: -368, periodicRecovery: true),
+            F0Probe(swiftF0Threshold: 0.2, periodicRecovery: true),
+            F0Probe(swiftF0HoldThreshold: 0.2, periodicRecovery: true),
+            F0Probe(periodicRecovery: true, carryNSFPhase: true),
+            F0Probe(periodicRecovery: true, controlHz: 220)
+        ]
+        for probe in probes {
+            XCTAssertThrowsError(try decode([220, 220, 220, 220, 220], confidence: [1, 1, 1, 1, 1], probe: probe))
+        }
+    }
+
     func testInvalidDataCannotReachLogarithm() {
         let ok: [Float] = [1, 1, 1, 1, 1]
         for x: Float in [0, -1, .nan, .infinity] {

@@ -107,6 +107,11 @@ def read_trace(folder):
     phase_mode = m.get('nsfPhase', 'reset')
     if phase_mode not in ('reset', 'carry'):
         raise ValueError('unknown NSF phase mode')
+    if 'periodicRecovery' in m and (
+            m['periodicRecovery'] is not True or m['tracker'] != 'swiftf0'
+            or phase_mode != 'reset' or m['center16'] != -272 or m.get('threshold') != 0.5
+            or any(key in m for key in ('controlHz', 'controlPattern', 'holdThreshold'))):
+        raise ValueError('invalid SwiftF0 periodic recovery settings')
     if 'holdThreshold' in m:
         hold, onset = m['holdThreshold'], m.get('threshold')
         if (m['tracker'] != 'swiftf0' or phase_mode != 'reset' or m['center16'] != -272
@@ -141,6 +146,12 @@ def read_trace(folder):
             count = region + 1 if field == 'phase' else skip + region
             if len(values) != count or not np.isfinite(values).all():
                 raise ValueError('invalid frame data: ' + field)
+        if 'periodicRecovery' in m:
+            for score, hz in zip(np.asarray(block['confidence'], dtype=np.float32), block['rawHz']):
+                if (not 0 <= score <= 1 or hz < 0 or (score >= 0.5 and hz == 0)
+                        or (score < np.float32(0.2) and hz > 0)
+                        or (score < 0.5 and hz > 0 and not 65.4 <= hz <= 1046.5)):
+                    raise ValueError('invalid SwiftF0 recovery decision')
         if 'holdThreshold' in m:
             # At 10 ms the nearest 16 ms lattice point may repeat, never skip.
             # Repeated scores preserve the same state for hold <= onset.
@@ -221,6 +232,7 @@ def analyze(folder, lag_ms=0):
     all_frames = np.ones_like(common)
     pairs = [('tracker', 'synth'), ('synth', 'src'), ('src', 'sola'), ('sola', 'output')]
     return dict(tracker=m['tracker'], pitch=m['pitch'], seed=m['seed'], blocks=len(blocks),
+                periodicRecovery=m.get('periodicRecovery', False),
                 extraLagMs=lag_ms, gatedBlocks=int(field('gated').sum()),
                 topBins=int((field('coarse')[rows, frame] == 255).sum()),
                 above1100=int((shifted > 1100).sum()), frames=int(ref.size),

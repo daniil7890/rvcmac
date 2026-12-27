@@ -16,6 +16,7 @@ package final class F0Probe {
 
     package let swiftF0Threshold: Float?
     package let swiftF0HoldThreshold: Float?
+    package let periodicRecovery: Bool
     package let carryNSFPhase: Bool
     package let controlHz: Float?
     package let pattern: Pattern
@@ -65,11 +66,13 @@ package final class F0Probe {
     }
 
     package init(swiftF0Center16: Int? = nil, swiftF0Threshold: Float? = nil,
-                 swiftF0HoldThreshold: Float? = nil, carryNSFPhase: Bool = false, controlHz: Float? = nil,
+                 swiftF0HoldThreshold: Float? = nil, periodicRecovery: Bool = false,
+                 carryNSFPhase: Bool = false, controlHz: Float? = nil,
                  pattern: Pattern = .constant) {
         self.pattern = pattern
         self.controlHz = controlHz
         self.swiftF0HoldThreshold = swiftF0HoldThreshold
+        self.periodicRecovery = periodicRecovery
         self.carryNSFPhase = carryNSFPhase
         self.swiftF0Threshold = swiftF0Threshold
         self.swiftF0Center16 = swiftF0Center16

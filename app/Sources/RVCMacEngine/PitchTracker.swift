@@ -70,6 +70,33 @@ enum PitchMetadata {
 /// Map the native 16 ms lattice onto the RVC 10 ms lattice in the same window.
 /// A one-sided voiced neighbour is used only on its own side of the midpoint.
 enum SwiftF0Decoder {
+    // Offline only. Check the proposed period on the original 16 ms lattice.
+    // The full 40 ms neighbourhood must already be in this inference window.
+    static func periodic(_ audio: [Float], center: Int, pitch: Float) -> Bool {
+        guard (65.4...1046.5).contains(pitch), center >= 320, center <= audio.count-320 else {
+            return false
+        }
+        let lag = Int((16_000 / pitch).rounded())
+        func correlation(_ offset: Int) -> Double {
+            let count = Double(640-offset)
+            var x = 0.0, y = 0.0, xx = 0.0, yy = 0.0, xy = 0.0
+            for i in (center-320)..<(center+320-offset) {
+                let a = Double(audio[i]), b = Double(audio[i+offset])
+                x += a
+                y += b
+                xx += a*a
+                yy += b*b
+                xy += a*b
+            }
+            xx -= x*x/count
+            yy -= y*y/count
+            guard xx > count*1e-6, yy > count*1e-6 else { return 0 }
+            return (xy-x*y/count) / sqrt(xx*yy)
+        }
+        // A shorter, equally convincing period can indicate an octave error.
+        return correlation(lag) >= 0.80 && correlation((lag+1)/2) < 0.80
+    }
+
     static func decode(audio: [Float], pitch: [Float], confidence: inout [Float],
                        output: inout [Float], meta: SwiftF0Metadata, probe: F0Probe?) throws {
         try meta.validate(samples: audio.count)
@@ -84,6 +111,17 @@ enum SwiftF0Decoder {
                 var peak: Float = 0
                 vDSP_maxmgv(samples.baseAddress! + i*meta.hop, 1, &peak, vDSP_Length(meta.hop))
                 if peak < 1e-3 { confidence[i] = 0 }
+            }
+        }
+        var recovered: [Bool]?
+        if let probe, probe.periodicRecovery {
+            guard probe.swiftF0Threshold == nil, probe.swiftF0HoldThreshold == nil,
+                  probe.swiftF0Center16 == nil, !probe.carryNSFPhase, probe.controlHz == nil else {
+                throw PitchFailure.metadata
+            }
+            recovered = pitch.indices.map { i in
+                confidence[i] >= 0.20 && confidence[i] < threshold &&
+                    periodic(audio, center: i*meta.hop, pitch: pitch[i])
             }
         }
         // Trace-only hysteresis on the 16 ms lattice. Replay the history within
@@ -111,7 +149,8 @@ enum SwiftF0Decoder {
             let nearest = fraction < 0.5 ? left : right
             probe?.confidence[t] = confidence[nearest]
             if !voiced(nearest) {
-                output[t] = 0
+                // A recovered neighbour must never change baseline interpolation.
+                output[t] = recovered?[nearest] == true ? pitch[nearest] : 0
             } else if voiced(left) && voiced(right) {
                 output[t] = expf(logf(pitch[left]) * (1-fraction) + logf(pitch[right]) * fraction)
             } else {

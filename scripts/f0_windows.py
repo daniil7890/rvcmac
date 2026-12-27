@@ -58,7 +58,7 @@ def octave(first, second):
     sc.match_inputs(*traces)
     m, n = [t[0] for t in traces]
     if ('controlHz' in m or 'controlHz' in n or (m['pitch'], n['pitch']) != (0, 12)
-            or any(m.get(k) != n.get(k) for k in ('tracker', 'threshold', 'holdThreshold', 'center16'))
+            or any(m.get(k) != n.get(k) for k in ('tracker', 'threshold', 'holdThreshold', 'center16', 'periodicRecovery'))
             or any(x['rawHz'] != y['rawHz'] for x, y in zip(m['blocks'], n['blocks']))):
         raise ValueError('expected matched natural 0 and +12 traces of the same tracker')
     index = central_indices(m)
@@ -168,7 +168,7 @@ def profiles(first, second):
     match = sc.match_inputs(*traces)
     m, n = [t[0] for t in traces]
     if (not match['samePitchInputs'] or 'controlHz' in m or 'controlHz' in n
-            or any(m.get(k) != n.get(k) for k in ('pitch', 'tracker', 'threshold', 'holdThreshold', 'center16'))
+            or any(m.get(k) != n.get(k) for k in ('pitch', 'tracker', 'threshold', 'holdThreshold', 'center16', 'periodicRecovery'))
             or any(x['rawHz'] != y['rawHz'] or x['shiftedHz'] != y['shiftedHz']
                    for x, y in zip(m['blocks'], n['blocks']))):
         raise ValueError('expected identical natural F0, pitch indices and excitation')
@@ -217,7 +217,8 @@ def compare(first, second):
     else:
         targets = [req[:, :, 3] for req, _ in data]
         groups['bothVoiced'] = eligible & (targets[0] > 0) & (targets[1] > 0)
-    result = dict(pitch=m['pitch'], seed=m['seed'], blocks=len(m['blocks']))
+    result = dict(pitch=m['pitch'], seed=m['seed'], blocks=len(m['blocks']),
+                  periodicRecovery=m.get('periodicRecovery', False))
     for label, (requests, sources) in zip(labels, data):
         target = requests[:, :, 3]
         subsets = groups.copy()

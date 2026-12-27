@@ -117,6 +117,26 @@ class TestF0Stages(unittest.TestCase):
         with self.assertRaises(ValueError):
             stages.read_trace(self.folder)
 
+    def test_periodic_recovery_only_permits_weak_supported_candidates(self):
+        m = fixture(self.folder)
+        manifest = self.folder/'manifest.json'
+        m.update(tracker='swiftf0', threshold=0.5, periodicRecovery=True)
+        m['blocks'][0]['confidence'][4] = 0.2
+        manifest.write_text(json.dumps(m))
+        stages.read_trace(self.folder)
+        for key, value in [('tracker', 'fcpe'), ('holdThreshold', 0.2), ('periodicRecovery', 1),
+                           ('threshold', 0.2), ('nsfPhase', 'carry'), ('center16', -368)]:
+            with self.subTest(key=key):
+                manifest.write_text(json.dumps({**m, key: value}))
+                with self.assertRaises(ValueError):
+                    stages.read_trace(self.folder)
+        for score, hz in [(0.19, 220), (0.25, 30), (0.5, 0), (1.1, 200)]:
+            m['blocks'][0]['confidence'][4] = score
+            m['blocks'][0]['rawHz'][4] = hz
+            manifest.write_text(json.dumps(m))
+            with self.assertRaises(ValueError):
+                stages.read_trace(self.folder)
+
     def test_truncated_audio_is_rejected(self):
         fixture(self.folder)
         (self.folder/'audio.f32').write_bytes(b'')

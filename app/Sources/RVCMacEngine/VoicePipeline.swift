@@ -164,7 +164,7 @@ package final class VoicePipeline {
     }
 
     /// Makes the next `process` calls reproducible: clears the audio history and reseeds the noise.
-    /// Only the offline harness calls this; the live engine keeps using `reset()`.
+    /// Only offline checks call this. The live engine keeps using `reset()`.
     package func resetForHarness(seed: UInt64) {
         reset()
         for i in 0..<f0.count { f0[i] = 0 }

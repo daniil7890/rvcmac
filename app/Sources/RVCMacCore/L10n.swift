@@ -33,6 +33,36 @@ public enum Loc {
     }
 
     public static let english: [String: String] = [
+        "Выберите профиль с более длинным блоком или склейкой.":
+            "Choose a profile with a longer block or crossfade.",
+        "Синтезатор вернул некорректный сигнал.":
+            "The synthesizer returned an invalid signal.",
+        "Проверка диапазона…":
+            "Checking voice range…",
+        "Диапазон":
+            "Range",
+        "Верхний диапазон голоса":
+            "Upper voice range",
+        "Пять постоянных тонов на синтетическом входе. Проверка выполняется на CPU без микрофона, воспроизведения и сохранения звука. Настройки голоса не меняются.":
+            "Five fixed tones on a synthetic input. This CPU test does not use the microphone, play or save audio, or change your voice settings.",
+        "%@ Гц":
+            "%@ Hz",
+        "Остановка…":
+            "Stopping…",
+        "Проверить диапазон":
+            "Check range",
+        "Остановите обработку и дождитесь завершения других операций.":
+            "Stop live processing and wait for other tasks to finish.",
+        "Доля энергии на заданной частоте показывает, насколько выражен тон до склейки блоков. Резкий спад — повод прослушать голос на нужной высоте. Это не оценка качества речи и не ограничение сдвига.":
+            "The energy share shows how strong the requested tone is before crossfading. If it drops sharply, listen to the voice at your intended pitch. This test does not rate speech quality or limit pitch shifts.",
+        "Частота":
+            "Frequency",
+        "Доля энергии тона":
+            "Tone energy share",
+        "Активных окон":
+            "Active windows",
+        "Мало данных":
+            "Insufficient data",
         "Остановлено":
             "Stopped",
         "Дождись окончания бенчмарка.":

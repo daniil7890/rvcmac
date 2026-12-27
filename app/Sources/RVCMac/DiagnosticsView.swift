@@ -37,6 +37,7 @@ struct DiagnosticsView: View {
                 Text("Live").tag(0)
                 Text(tr("Бенчмарк")).tag(1)
                 Text(tr("Сравнение")).tag(2)
+                Text(tr("Диапазон")).tag(3)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -45,6 +46,7 @@ struct DiagnosticsView: View {
             switch ui.tab {
             case 0: LivePanel()
             case 1: BenchmarkPanel()
+            case 3: VoiceRangePanel()
             default: ComparePanel()
             }
         }
@@ -199,6 +201,99 @@ private struct LivePanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
         }
+    }
+}
+
+// MARK: - Voice range
+
+private struct VoiceRangePanel: View {
+    @EnvironmentObject var s: AppState
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Label(tr("Верхний диапазон голоса"), systemImage: "waveform.path.ecg")
+                    .font(.title2.bold())
+                Text(tr("Пять постоянных тонов на синтетическом входе. Проверка выполняется на CPU без микрофона, воспроизведения и сохранения звука. Настройки голоса не меняются."))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    if let voice = s.currentVoice, let config = s.currentConfig {
+                        Text(voice.name).fontWeight(.medium).lineLimit(1)
+                        Text(config.key).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    } else {
+                        Text(tr("Выбери голос с собранной конфигурацией."))
+                    }
+                    Spacer()
+                    if s.rangeRunning {
+                        ProgressView().controlSize(.small)
+                        if let hz = s.rangeHz {
+                            Text(trf("%@ Гц", String(hz))).monospacedDigit()
+                        } else {
+                            Text(s.rangeStopping ? tr("Остановка…") : tr("Загрузка моделей…"))
+                        }
+                        Button(tr("Остановить")) { s.stopRange() }.disabled(s.rangeStopping)
+                    } else {
+                        Button(tr("Проверить диапазон")) { s.checkRange() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!s.canCheckRange)
+                    }
+                }
+                if !s.rangeRunning && !s.canCheckRange && s.currentConfig != nil {
+                    Text(tr("Остановите обработку и дождитесь завершения других операций."))
+                        .foregroundStyle(.secondary)
+                }
+                if let error = s.rangeError {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+                if let result = s.rangeResult {
+                    RangeReadings(points: result.points)
+                }
+                Text(tr("Доля энергии на заданной частоте показывает, насколько выражен тон до склейки блоков. Резкий спад — повод прослушать голос на нужной высоте. Это не оценка качества речи и не ограничение сдвига."))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct RangeReadings: View {
+    let points: [VoiceRange.Point]
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+            GridRow {
+                Text(tr("Частота"))
+                Text(tr("Доля энергии тона")).gridCellColumns(2)
+                Text(tr("Активных окон"))
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            ForEach(points, id: \.hz) { p in
+                GridRow {
+                    Text(trf("%@ Гц", String(p.hz))).fontWeight(.medium)
+                    if let share = p.share {
+                        GeometryReader { proxy in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.secondary.opacity(0.14))
+                                Capsule().fill(Color.accentColor).frame(width: proxy.size.width * share)
+                            }
+                        }
+                        .frame(minWidth: 140).frame(height: 9)
+                        .accessibilityHidden(true)
+                        Text(share, format: .percent.precision(.fractionLength(1)))
+                            .gridColumnAlignment(.trailing)
+                    } else {
+                        Text(tr("Мало данных")).foregroundStyle(.secondary).gridCellColumns(2)
+                    }
+                    Text("\(p.active) / \(p.windows)").foregroundStyle(.secondary)
+                }
+                .monospacedDigit()
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(16)
+        .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 

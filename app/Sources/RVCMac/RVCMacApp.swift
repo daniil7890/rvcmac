@@ -254,7 +254,7 @@ struct ContentView: View {
                     ProgressView().controlSize(.small)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(s.setupRunning ? s.setupPhase : s.status).lineLimit(1)
+                    Text(s.rangeRunning ? tr("Проверка диапазона…") : (s.setupRunning ? s.setupPhase : s.status)).lineLimit(1)
                     if s.running {
                         let load = s.stats.blockMs > 0 ? s.stats.processMs / s.stats.blockMs : 0
                         Text(liveLine)

@@ -142,6 +142,16 @@ final class AppState: ObservableObject {
     @Published var reportFiles: [URL] = []
     @Published var lastReport: Report?
     private let benchCancel = AtomicInt(0)
+    @Published private var rangeSnapshot: (voice: VoiceInfo, result: VoiceRange.Result)?
+    @Published private var rangeCancel: AtomicInt?
+    @Published private(set) var rangeHz: Int?
+    @Published private var rangeFailure: (voice: VoiceInfo, config: LatencyConfig, message: String)?
+    var rangeError: String? {
+        guard let failure = rangeFailure, failure.voice == currentVoice,
+              failure.config == currentConfig else { return nil }
+        return failure.message
+    }
+    var rangeStopping: Bool { rangeCancel?.value == 1 }
 
     private var engine: VoiceEngine?
     private var pendingAudioCleanup: AudioIO?
@@ -180,6 +190,8 @@ final class AppState: ObservableObject {
     // MARK: library / devices
 
     func refreshVoices() {
+        rangeSnapshot = nil
+        rangeFailure = nil
         voices = ModelLibrary.voices()
         var issues: [String: [String]] = [:]
         for v in voices {
@@ -257,6 +269,7 @@ final class AppState: ObservableObject {
     }
 
     func start() {
+        guard !rangeRunning else { appendLog(tr("Дождись окончания текущей операции.")); return }
         guard !benchRunning else { appendLog(tr("Дождись окончания бенчмарка.")); return }
         guard let voice = currentVoice else { appendLog(tr("Нет выбранного голоса — импортируй модель.")); return }
         guard let cfg = currentConfig else { appendLog(tr("Для этих настроек задержки модель ещё не сконвертирована.")); return }
@@ -467,6 +480,7 @@ final class AppState: ObservableObject {
     /// Quit once the teardown is done: the device is released and the session summary reaches the
     /// log before the process goes away.
     func quit() {
+        if rangeRunning { stopRange() }
         stop()
         let pending = teardown
         Task { @MainActor in
@@ -658,6 +672,7 @@ final class AppState: ObservableObject {
     }
 
     func applyProfile(_ p: Profile) {
+        guard !rangeRunning else { appendLog(tr("Дождись окончания текущей операции.")); return }
         let before = currentAsProfile(name: "")
         let needsRestart = running && (p.latencyKey != before.latencyKey || p.compute != before.compute)
         let voiceChanged = p.voice != selectedVoice
@@ -825,6 +840,64 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: offline voice range
+
+    var canCheckRange: Bool {
+        !running && !busy && !benchRunning && !session.isStarting && teardown == nil && currentConfig != nil
+    }
+
+    var rangeRunning: Bool { rangeCancel != nil }
+
+    var rangeResult: VoiceRange.Result? {
+        guard let saved = rangeSnapshot, saved.voice == currentVoice,
+              saved.result.configuration == currentKey else { return nil }
+        return saved.result
+    }
+
+    func checkRange() {
+        guard canCheckRange, let voice = currentVoice, let cfg = currentConfig else { return }
+        let cancel = AtomicInt()
+        rangeCancel = cancel
+        rangeSnapshot = nil
+        rangeFailure = nil
+        rangeHz = nil
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            do {
+                let report = try VoiceRange.run(voice: voice, config: cfg, progress: { hz in
+                    Task { @MainActor in
+                        guard self.rangeCancel === cancel, cancel.value == 0 else { return }
+                        self.rangeHz = hz
+                    }
+                }, isCancelled: { cancel.value != 0 })
+                await MainActor.run {
+                    guard self.rangeCancel === cancel else { return }
+                    if cancel.value == 0, self.currentVoice == voice, self.currentConfig == cfg {
+                        self.rangeSnapshot = (voice, report)
+                    }
+                    self.finishRange()
+                }
+            } catch {
+                await MainActor.run {
+                    guard self.rangeCancel === cancel else { return }
+                    if cancel.value == 0 { self.rangeFailure = (voice, cfg, error.localizedDescription) }
+                    self.finishRange()
+                }
+            }
+        }
+    }
+
+    func stopRange() {
+        rangeCancel?.value = 1
+        rangeHz = nil
+    }
+
+    private func finishRange() {
+        rangeCancel = nil
+        rangeHz = nil
+        busy = false
+    }
+
     func chooseBenchmarkFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.audio]
@@ -945,7 +1018,7 @@ final class AppState: ObservableObject {
     }
 
     func installConverter(then: (() -> Void)? = nil) {
-        guard !setupRunning else { return }
+        guard !setupRunning, !rangeRunning else { return }
         if running { stop() }
         setupRunning = true
         busy = true

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Scratch owned by one offline harness. Never attached to the live pipeline.
+/// Scratch owned by a single offline check. Never attached to the live pipeline.
 /// The pre-gate slice and the model's overlapping segments are different timelines.
 package final class F0Probe {
     package internal(set) var decodedHz: [Float] = []

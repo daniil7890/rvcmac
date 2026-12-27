@@ -10,6 +10,7 @@ import RVCMacEngine
 
 let usage = """
 usage: rvcmac-harness --check-audio-devices   read-only HAL format check, no capture or playback
+       rvcmac-harness --voice-range on --voice NAME --block MS --extra MS --crossfade MS [--home DIR]
        rvcmac-harness (--input FILE | --synthetic SECONDS) --voice NAME --block MS --extra MS --crossfade MS [options]
 
   --compute ane-gpu|ane|gpu|cpu   compute units (default ane-gpu)
@@ -62,7 +63,7 @@ struct Options {
         "bypass-at", "bypass-off-at", "gain", "gain-at", "gain-to",
         "device-rate", "output-rate", "input-buffer", "output-buffer", "runs", "warmup", "pacing", "seed",
         "loop-minutes", "home", "out", "f0-trace", "swiftf0-center16", "swiftf0-threshold", "swiftf0-hold-threshold", "nsf-phase",
-        "synth-f0-hz", "synth-pattern", "synth-inputs",
+        "synth-f0-hz", "synth-pattern", "synth-inputs", "voice-range",
     ]
 
     init(_ args: [String]) throws {
@@ -241,6 +242,13 @@ func fmt(_ v: Double) -> String { String(format: "%.1f", v) }
 // MARK: - Run
 
 func runHarness(_ o: Options) throws {
+    let range = o.string("voice-range")
+    if let range {
+        let allowed: Set<String> = ["voice-range", "voice", "block", "extra", "crossfade", "home"]
+        guard range == "on", Set(o.values.keys).isSubset(of: allowed) else {
+            throw HarnessError("--voice-range on accepts only voice, block, extra, crossfade and home")
+        }
+    }
     let mode = o.string("f0-trace") ?? "off"
     guard ["on", "off"].contains(mode) else { throw HarnessError("--f0-trace expects on or off") }
     let tracing = mode == "on"
@@ -270,6 +278,13 @@ func runHarness(_ o: Options) throws {
     let key = LatencyConfig.key(block: try o.int("block"), extra: try o.int("extra"), crossfade: try o.int("crossfade"))
     guard let cfg = voice.configs.values.first(where: { $0.key == key }) else {
         throw HarnessError("voice '\(voiceName)' has no config \(key); available: \(voice.configs.keys.sorted().joined(separator: ", "))")
+    }
+    if range != nil {
+        let result = try VoiceRange.run(voice: voice, config: cfg)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        print(String(decoding: try encoder.encode(result), as: UTF8.self))
+        return
     }
     let computeNames: [String: ComputeChoice] = ["ane-gpu": .neuralEngine, "ane": .aneOnly, "gpu": .gpu, "cpu": .cpu]
     let computeArg = o.string("compute") ?? "ane-gpu"

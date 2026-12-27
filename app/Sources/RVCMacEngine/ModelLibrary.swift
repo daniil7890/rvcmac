@@ -185,7 +185,7 @@ package final class LoadedVoice {
     package let indexVectors: [Float]?
     package let indexNorms: [Float]?
 
-    package init(voice: VoiceInfo, config: LatencyConfig, units: MLComputeUnits) throws {
+    package init(voice: VoiceInfo, config: LatencyConfig, units: MLComputeUnits, loadIndex: Bool = true) throws {
         self.voice = voice
         self.config = config
         let shared = RVCMacPaths.models.appendingPathComponent(config.shared)
@@ -200,7 +200,7 @@ package final class LoadedVoice {
         synth = try ModelLibrary.load(ModelLibrary.voiceDir(voice).appendingPathComponent(config.synth), units: units)
         upp = voice.upp ?? voice.sr / 100
         interChannels = voice.interChannels ?? 192
-        if let info = voice.index {
+        if loadIndex, let info = voice.index {
             let url = ModelLibrary.voiceDir(voice).appendingPathComponent(info.file)
             let data = try Data(contentsOf: url)
             let n = info.count * info.dim

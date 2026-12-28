@@ -146,7 +146,7 @@ final class PitchTrackerTests: XCTestCase {
         let signal = tone(250), pitch: [Float] = [190, 210, 250, 270, 280]
         let scores: [Float] = [1, 0.5, 0.2, 0.9, 0.9]
         let base = try decode(pitch, confidence: scores, audio: signal)
-        let probe = F0Probe(periodicRecovery: true)
+        let probe = F0Probe(periodicRecovery: .on)
         let recovered = try decode(pitch, confidence: scores, audio: signal, probe: probe)
         XCTAssertEqual(base[5], 0)
         XCTAssertEqual(recovered[5], 250)
@@ -161,18 +161,67 @@ final class PitchTrackerTests: XCTestCase {
         for (samples, score) in [(tone(0), Float(0.35)), (tone(250), Float(0.2).nextDown),
                                  (tone(500), 0.4), (tone(125), 0.4)] {
             let weak = try decode(pitch, confidence: [Float](repeating: score, count: 5),
-                                  audio: samples, probe: F0Probe(periodicRecovery: true))
+                                  audio: samples, probe: F0Probe(periodicRecovery: .on))
             XCTAssertTrue(weak.allSatisfy { $0 == 0 })
+        }
+    }
+
+    private func supported(_ mode: F0Probe.Recovery, _ scores: [Float], _ pitch: [Float]) -> [Int] {
+        let mask = SwiftF0Decoder.supported(scores.map { $0 >= 0.2 && $0 < 0.5 },
+                                           pitch: pitch, confidence: scores, threshold: 0.5, mode: mode)
+        return mask.indices.filter { mask[$0] }
+    }
+
+    func testAdjacentUsesOnlyOriginalAnchorsAndChecksPitch() {
+        let scores: [Float] = [0.5, 0.2, 0.3, 0.4, 0.8]
+        XCTAssertEqual(supported(.adjacent, scores, [220, 220, 220, 220, 220]), [1, 3])
+        // 239 Hz is 143.4 cents above 220 Hz, 240 Hz is just over 150 cents.
+        XCTAssertEqual(supported(.adjacent, scores, [440, 220, 220, 220, 239]), [3])
+        XCTAssertTrue(supported(.adjacent, scores, [440, 220, 220, 220, 240]).isEmpty)
+        XCTAssertTrue(supported(.adjacent, [0.4, 0.4, 0.4], [220, 220, 220]).isEmpty)
+    }
+
+    func testSustainCannotAnticipateAnOnsetOrExtendItself() {
+        let scores: [Float] = [0.3, 0.5, 0.3, 0.3, 0.9]
+        XCTAssertEqual(supported(.adjacent, scores, [220, 220, 220, 220, 220]), [0, 2, 3])
+        XCTAssertEqual(supported(.sustain, scores, [220, 220, 220, 220, 220]), [2])
+        XCTAssertTrue(supported(.sustain, scores, [220, 440, 220, 220, 220]).isEmpty)
+    }
+
+    func testInteriorRequiresCompleteShortGapAndStablePitch() {
+        XCTAssertEqual(supported(.interior, [0.5, 0.2, 1], [220, 230, 225]), [1])
+        XCTAssertEqual(supported(.interior, [1, 0.4, 0.3, 0.5], [220, 222, 230, 220]), [1, 2])
+        XCTAssertTrue(supported(.interior, [1, 0.4, 0.3, 1], [210, 220, 221, 240]).isEmpty)
+        XCTAssertTrue(supported(.interior, [1, 0.3, 0.3, 0.3, 1], [220, 220, 220, 220, 220]).isEmpty)
+        XCTAssertTrue(supported(.interior, [0.3, 0.5, 0.3], [220, 220, 220]).isEmpty)
+        XCTAssertTrue(supported(.interior, [1, 0.3, 0, 0.3, 1], [220, 220, 220, 220, 220]).isEmpty)
+    }
+
+    func testSupportModesOnlyRestorePeriodicCellsAndPreserveInterpolation() throws {
+        let pitch: [Float] = [210, 240, 250, 258, 260]
+        for right: Float in [0, 0.8] {
+            let scores: [Float] = [0.8, 0.9, 0.3, right, 1]
+            let audio = tone(250)
+            let base = try decode(pitch, confidence: scores, audio: audio)
+            for mode in [F0Probe.Recovery.adjacent, .interior, .sustain] {
+                let probe = F0Probe(periodicRecovery: mode)
+                let out = try decode(pitch, confidence: scores, audio: audio, probe: probe)
+                XCTAssertEqual(out[5], mode != .interior || right > 0 ? 250 : 0)
+                for i in base.indices where i != 5 { XCTAssertEqual(out[i], base[i]) }
+                XCTAssertEqual(probe.confidence[5], 0.3)
+                let wrong = try decode(pitch, confidence: scores, audio: tone(500), probe: probe)
+                XCTAssertEqual(wrong[5], 0)
+            }
         }
     }
 
     func testRecoveryRejectsOtherExperiments() {
         let probes = [
-            F0Probe(swiftF0Center16: -368, periodicRecovery: true),
-            F0Probe(swiftF0Threshold: 0.2, periodicRecovery: true),
-            F0Probe(swiftF0HoldThreshold: 0.2, periodicRecovery: true),
-            F0Probe(periodicRecovery: true, carryNSFPhase: true),
-            F0Probe(periodicRecovery: true, controlHz: 220)
+            F0Probe(swiftF0Center16: -368, periodicRecovery: .on),
+            F0Probe(swiftF0Threshold: 0.2, periodicRecovery: .on),
+            F0Probe(swiftF0HoldThreshold: 0.2, periodicRecovery: .on),
+            F0Probe(periodicRecovery: .on, carryNSFPhase: true),
+            F0Probe(periodicRecovery: .on, controlHz: 220)
         ]
         for probe in probes {
             XCTAssertThrowsError(try decode([220, 220, 220, 220, 220], confidence: [1, 1, 1, 1, 1], probe: probe))

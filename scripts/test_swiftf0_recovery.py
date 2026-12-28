@@ -1,4 +1,4 @@
-"""Synthetic tests for the four-way SwiftF0 voicing comparison."""
+"""Synthetic tests for the SwiftF0 recovery and voicing boundary comparisons."""
 import importlib.util
 import json
 from pathlib import Path
@@ -17,9 +17,10 @@ recovery = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(recovery)
 
 
-def fixture(root):
+def fixture(root, names=recovery.MODES):
     paths = []
-    for mode, threshold in zip(recovery.MODES, (0.006, 0.5, 0.2, 0.5)):
+    for mode in names:
+        threshold = {'fcpe': 0.006, 'low': 0.2}.get(mode, 0.5)
         folder = root/mode
         folder.mkdir()
         paths.append(folder)
@@ -28,7 +29,7 @@ def fixture(root):
         with (folder/'audio.f32').open('wb') as audio:
             for i, x in enumerate(mic.reshape(10, -1)):
                 raw = [220]*66
-                if mode == 'swift' and i == 2:
+                if mode in ('swift', 'interior') and i == 2:
                     raw[55] = 0
                 scores = [0.9]*66
                 if i == 2:
@@ -43,8 +44,10 @@ def fixture(root):
                         modelRate=40000, warmup=10, seed=1, indexRatio=0, protect=0.5, gateDB=-60,
                         gateHysteresisDB=6, gateHoldMs=200, pitch=12, center16=-272, nsfPhase='reset',
                         hop16=160, blockF=10, regionF=16, skip=50, fadeSamples=2400, blocks=blocks)
-        if mode == 'periodic':
+        if mode in ('periodic', 'adjacent', 'interior', 'sustain'):
             manifest['periodicRecovery'] = True
+        if mode in ('adjacent', 'interior', 'sustain'):
+            manifest['recoverySupport'] = mode
         (folder/'manifest.json').write_text(json.dumps(manifest))
         wave = 0.2*np.sin(2*np.pi*440*np.arange(48000)/48000)
         sf.write(folder/'output.wav', wave, 48000, subtype='FLOAT')
@@ -62,10 +65,126 @@ class RecoveryTests(unittest.TestCase):
                                 capture_output=True, text=True, check=True)
         self.assertNotIn(str(self.paths[0].parent), result.stdout)
         data = json.loads(result.stdout)
+        self.assertNotIn('windows', data)
         self.assertEqual(data['tracker']['cells'], 92)
         self.assertEqual(data['output']['cells'], 85)
         self.assertEqual(data['tracker']['modes']['periodic']['addedCorrect'], 1)
         self.assertEqual(data['output']['modes']['swift']['correct'], 85)
+
+    def boundary_paths(self):
+        root = self.paths[0].parent/'boundaries'
+        root.mkdir()
+        return fixture(root, recovery.BOUNDARIES)
+
+    def test_boundary_cli_all_swift_and_added_relative_to_stock(self):
+        result = subprocess.run([sys.executable, '-I', '-B', SCRIPT, '--boundaries', *self.boundary_paths(),
+                                 '--lag-ms', '80'], capture_output=True, text=True, check=True)
+        data = json.loads(result.stdout)
+        for stage in ('tracker', 'output'):
+            self.assertEqual(list(data[stage]['modes']), list(recovery.BOUNDARIES))
+            for row in data[stage]['modes'].values():
+                self.assertIn('removedUnvoiced', row)
+        self.assertEqual([r['addedCorrect'] for r in data['tracker']['modes'].values()], [0, 1, 1, 0, 1])
+
+        self.assertEqual(data['windows']['swift']['unchanged']['blocks'], 10)
+        self.assertEqual(data['windows']['periodic']['central']['blocks'], 1)
+
+    def test_window_changes_count_context_tails_and_current_output(self):
+        stock, _, _, trace, _ = [recovery.control.stages.read_trace(p) for p in self.boundary_paths()]
+        # B=10, R=16, skip=50. Central [53,63) wins over simultaneous changes
+        # in either tail. A changed overlap wins over history alone.
+        for i, cells in enumerate(([49], [2,52], [63], [53], [1,50,62,65])):
+            for j in cells:
+                trace[0]['blocks'][i]['rawHz'][j] = 330
+        trace[2][[0,2,4], -1] = 1e-8
+        trace[0]['blocks'][1]['offset'] = 1
+        trace[0]['blocks'][4]['offset'] = 2
+        # First and last sample of separate blocks, including one unchanged window.
+        trace[-1][[4799, 4800, 5*4800]] += 1e-10
+        result = recovery.window_changes(stock, trace)
+        for group, expected in [('unchanged', (5,0,0,1)), ('historyOnly', (1,1,0,1)),
+                                ('overlapOnly', (2,1,1,1)), ('central', (2,1,1,0))]:
+            fields = ('blocks', 'synthChanged', 'offsetChanged', 'outputChanged')
+            self.assertEqual(tuple(result[group][k] for k in fields), expected)
+
+    def test_boundary_partition_at_fifty_ms_and_cropped_edges(self):
+        ref = np.zeros(35)
+        ref[[12,20]] = 220
+        baseline = ref.copy()
+        baseline[[5,6]] = 220
+        test = ref.copy()
+        test[[0,5,7,16,25,30]] = 220
+        result = recovery.summarize(ref, [baseline, test, test, ref, test], recovery.BOUNDARIES)
+        row = result['modes']['periodic']
+        keys = ('extraBefore','extraAfter','extraBetween','extraVoiced','extraEdges')
+        self.assertEqual([row[k] for k in keys], [1,1,1,1,2])
+        for x in result['modes'].values():
+            self.assertEqual(x['extraAll'], sum(x[k] for k in keys))
+            self.assertEqual(x['extraAll'], 2+x['addedUnvoiced']-x['removedUnvoiced'])
+        self.assertEqual([row['addedUnvoiced'], row['removedUnvoiced']], [5,1])
+        tiny = np.zeros(7)
+        short = recovery.summarize(tiny, [np.ones(7)]*5, recovery.BOUNDARIES)
+        self.assertEqual(short['modes']['swift']['extraEdges'], 7)
+        legacy = recovery.summarize(ref, [test, baseline, test, ref])
+        self.assertNotIn('extraBefore', legacy['modes']['periodic'])
+
+    def test_support_cannot_change_existing_or_add_unrecovered_values(self):
+        paths = self.boundary_paths()
+        for folder, index, hz, reason in [(2, 54, 219, 'existing pitch'),
+                                          (2, 55, 222, 'outside periodic'),
+                                          (1, 55, 0, 'outside periodic')]:
+            path = paths[folder]/'manifest.json'
+            original = path.read_text()
+            data = json.loads(original)
+            data['blocks'][2]['rawHz'][index] = hz
+            data['blocks'][2]['shiftedHz'][index] = hz*2
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, reason):
+                recovery.boundaries(*paths)
+            path.write_text(original)
+
+    def test_sustain_and_interior_cannot_recover_more_than_adjacent_in_history(self):
+        traces = [recovery.control.stages.read_trace(p) for p in self.boundary_paths()]
+        # Change only a context frame. Its periodic recovery is absent from adjacent.
+        for mode, trace in zip(recovery.BOUNDARIES, traces):
+            block = trace[0]['blocks'][1]
+            block['confidence'][0] = 0.3
+            if mode != 'periodic':
+                block['rawHz'][0] = block['shiftedHz'][0] = 0
+        recovery.validate(traces, recovery.BOUNDARIES)
+        for trace in traces[3:]:
+            block = trace[0]['blocks'][1]
+            block['rawHz'][0], block['shiftedHz'][0] = 220, 440
+            with self.assertRaisesRegex(ValueError, 'outside adjacent'):
+                recovery.validate(traces, recovery.BOUNDARIES)
+            block['rawHz'][0] = block['shiftedHz'][0] = 0
+
+    def test_cli_requires_exactly_five_boundary_or_four_legacy_traces(self):
+        paths = self.boundary_paths()
+        for args in [('--boundaries', *paths[:4]), tuple(paths)]:
+            proc = subprocess.run([sys.executable, '-I', '-B', SCRIPT, *args], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn('expected trace directories', proc.stderr)
+
+    def test_support_and_legacy_modes_are_not_interchangeable(self):
+        paths = self.boundary_paths()
+        with self.assertRaises(ValueError):
+            recovery.evaluate(*self.paths[:3], paths[2])
+        with self.assertRaises(ValueError):
+            recovery.boundaries(paths[0], paths[1], paths[3], paths[2], paths[4])
+        with self.assertRaises(ValueError):
+            recovery.boundaries(*self.paths, paths[4])
+        for folder, field, value in [(0, 'recoverySupport', None), (1, 'recoverySupport', 'adjacent'),
+                                      (2, 'periodicRecovery', False), (3, 'threshold', 0.2),
+                                      (4, 'recoverySupport', 'interior')]:
+            path = paths[folder]/'manifest.json'
+            original = path.read_text()
+            data = json.loads(original)
+            data[field] = value
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                recovery.boundaries(*paths)
+            path.write_text(original)
 
     def test_grid_matches_input_at_exact_samples_and_output_lag(self):
         traces = [recovery.control.stages.read_trace(p) for p in self.paths]
@@ -75,7 +194,7 @@ class RecoveryTests(unittest.TestCase):
         def sample(x, ratio=1):
             return x[::160]
         with patch.object(recovery, 'pyin16', side_effect=sample), \
-                patch.object(recovery, 'summarize', side_effect=lambda ref, xs: (ref, xs)):
+                patch.object(recovery, 'summarize', side_effect=lambda ref, xs, names: (ref, xs)):
             ref, xs = recovery.direct(traces, mic)
             np.testing.assert_array_equal(ref, np.arange(8, 100)*160-752)
             self.assertEqual(np.flatnonzero(xs[1] == 0).tolist(), [22-8])

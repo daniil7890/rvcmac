@@ -40,7 +40,8 @@ usage: rvcmac-harness --check-audio-devices   read-only HAL format check, no cap
   --swiftf0-center16 N             trace-only SwiftF0 calibration: -272 (default) or -368
   --swiftf0-threshold X           trace-only SwiftF0 confidence threshold (0 < X <= 1)
   --swiftf0-hold-threshold X      trace-only sustain threshold (0 < X <= onset, default onset)
-  --swiftf0-periodic on           trace only: recover weak SwiftF0 estimates with a period check
+  --swiftf0-periodic MODE         trace only: on (period check), adjacent (one strong neighbour),
+                                  interior (bracketed short gap), sustain (previous neighbour)
   --synth-f0-hz HZ                trace-only base before shift (65...520 Hz, --protect 0.5)
   --synth-pattern NAME            constant (default), step, glide or gap with --synth-f0-hz
   --synth-inputs on|off           private tensor replay for fixed-frequency traces only (default off)
@@ -325,13 +326,13 @@ func runHarness(_ o: Options) throws {
     guard seedValue >= 0 else { throw HarnessError("--seed must not be negative") }
     let seed = UInt64(seedValue)
 
-    let periodicRecovery = o.string("swiftf0-periodic") != nil
-    if periodicRecovery {
+    let periodicRecovery = o.string("swiftf0-periodic").flatMap(F0Probe.Recovery.init(rawValue:))
+    if o.string("swiftf0-periodic") != nil {
         let conflicts = ["swiftf0-center16", "swiftf0-threshold", "swiftf0-hold-threshold",
                          "nsf-phase", "synth-f0-hz"]
-        guard tracing, cfg.tracker == .swiftf0, o.string("swiftf0-periodic") == "on",
+        guard tracing, cfg.tracker == .swiftf0, periodicRecovery != nil,
               !conflicts.contains(where: { o.string($0) != nil }) else {
-            throw HarnessError("--swiftf0-periodic on needs a SwiftF0 trace with default calibration and no controls")
+            throw HarnessError("--swiftf0-periodic on|adjacent|interior|sustain needs a SwiftF0 trace with default calibration and no controls")
         }
     }
 

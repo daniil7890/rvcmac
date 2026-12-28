@@ -97,6 +97,41 @@ enum SwiftF0Decoder {
         return correlation(lag) >= 0.80 && correlation((lag+1)/2) < 0.80
     }
 
+    // Never use a recovered cell as an anchor. Work on the native 16 ms lattice,
+    // before repeated nearest-neighbour decisions on the 10 ms output grid.
+    static func supported(_ candidates: [Bool], pitch: [Float], confidence: [Float],
+                          threshold: Float, mode: F0Probe.Recovery) -> [Bool] {
+        if mode == .on { return candidates }
+        let limit = exp2f(150.0 / 1200)
+        var keep = [Bool](repeating: false, count: candidates.count)
+        func anchor(_ i: Int) -> Bool {
+            confidence.indices.contains(i) && confidence[i] >= threshold
+        }
+        func near(_ a: Float, _ b: Float) -> Bool {
+            max(a, b) / min(a, b) <= limit
+        }
+        if mode == .adjacent || mode == .sustain {
+            for i in candidates.indices where candidates[i] {
+                keep[i] = (anchor(i-1) && near(pitch[i], pitch[i-1])) ||
+                          (mode == .adjacent && anchor(i+1) && near(pitch[i], pitch[i+1]))
+            }
+            return keep
+        }
+        // Fill a whole gap of one or two weak cells, or leave it alone.
+        var i = 0
+        while i < candidates.count {
+            guard candidates[i] else { i += 1; continue }
+            let start = i
+            while i < candidates.count && candidates[i] { i += 1 }
+            guard i-start <= 2, anchor(start-1), anchor(i) else { continue }
+            let span = pitch[(start-1)...i]
+            if let low = span.min(), let high = span.max(), near(low, high) {
+                for j in start..<i { keep[j] = true }
+            }
+        }
+        return keep
+    }
+
     static func decode(audio: [Float], pitch: [Float], confidence: inout [Float],
                        output: inout [Float], meta: SwiftF0Metadata, probe: F0Probe?) throws {
         try meta.validate(samples: audio.count)
@@ -114,15 +149,17 @@ enum SwiftF0Decoder {
             }
         }
         var recovered: [Bool]?
-        if let probe, probe.periodicRecovery {
+        if let probe, let mode = probe.periodicRecovery {
             guard probe.swiftF0Threshold == nil, probe.swiftF0HoldThreshold == nil,
                   probe.swiftF0Center16 == nil, !probe.carryNSFPhase, probe.controlHz == nil else {
                 throw PitchFailure.metadata
             }
-            recovered = pitch.indices.map { i in
+            let candidates = pitch.indices.map { i in
                 confidence[i] >= 0.20 && confidence[i] < threshold &&
                     periodic(audio, center: i*meta.hop, pitch: pitch[i])
             }
+            recovered = supported(candidates, pitch: pitch, confidence: confidence,
+                                  threshold: threshold, mode: mode)
         }
         // Trace-only hysteresis on the 16 ms lattice. Replay the history within
         // this window, never feed the overlapping tail back into the next one.

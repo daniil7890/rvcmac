@@ -137,6 +137,21 @@ class TestF0Stages(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stages.read_trace(self.folder)
 
+    def test_recovery_support_requires_marked_periodic_trace(self):
+        m = fixture(self.folder)
+        manifest = self.folder/'manifest.json'
+        m.update(tracker='swiftf0', threshold=0.5)
+        for mode in ('adjacent', 'interior', 'sustain'):
+            manifest.write_text(json.dumps({**m, 'recoverySupport': mode}))
+            with self.assertRaises(ValueError):
+                stages.read_trace(self.folder)
+            manifest.write_text(json.dumps({**m, 'recoverySupport': mode, 'periodicRecovery': True}))
+            stages.read_trace(self.folder)
+        for mode in ('on', 'unknown', None, True):
+            manifest.write_text(json.dumps({**m, 'recoverySupport': mode, 'periodicRecovery': True}))
+            with self.assertRaises(ValueError):
+                stages.read_trace(self.folder)
+
     def test_truncated_audio_is_rejected(self):
         fixture(self.folder)
         (self.folder/'audio.f32').write_bytes(b'')

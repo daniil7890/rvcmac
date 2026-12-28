@@ -107,6 +107,9 @@ def read_trace(folder):
     phase_mode = m.get('nsfPhase', 'reset')
     if phase_mode not in ('reset', 'carry'):
         raise ValueError('unknown NSF phase mode')
+    if 'recoverySupport' in m and (
+            m.get('periodicRecovery') is not True or m['recoverySupport'] not in ('adjacent', 'interior', 'sustain')):
+        raise ValueError('invalid SwiftF0 recovery support')
     if 'periodicRecovery' in m and (
             m['periodicRecovery'] is not True or m['tracker'] != 'swiftf0'
             or phase_mode != 'reset' or m['center16'] != -272 or m.get('threshold') != 0.5
@@ -232,7 +235,7 @@ def analyze(folder, lag_ms=0):
     all_frames = np.ones_like(common)
     pairs = [('tracker', 'synth'), ('synth', 'src'), ('src', 'sola'), ('sola', 'output')]
     return dict(tracker=m['tracker'], pitch=m['pitch'], seed=m['seed'], blocks=len(blocks),
-                periodicRecovery=m.get('periodicRecovery', False),
+                periodicRecovery=m.get('periodicRecovery', False), recoverySupport=m.get('recoverySupport'),
                 extraLagMs=lag_ms, gatedBlocks=int(field('gated').sum()),
                 topBins=int((field('coarse')[rows, frame] == 255).sum()),
                 above1100=int((shifted > 1100).sum()), frames=int(ref.size),

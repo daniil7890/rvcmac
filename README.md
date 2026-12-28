@@ -168,7 +168,7 @@ swift run -c release rvcmac-harness --synthetic 10 --voice NAME --block 50 --ext
 
 Для [проверки форматов Core Audio](docs/HAL_MONITOR.md) после сборки выполните `app/.build/release/rvcmac-harness --check-audio-devices` из корня проекта. Команда не запускает микрофон и не меняет настройки устройств.
 
-Юнит-тесты (`cd app && swift test`, 186 тестов) требуют XCTest. Он есть только в полном Xcode, поэтому на каждый push тесты гоняются в GitHub Actions. Релизный архив собирается только после зелёных тестов на том же коммите.
+Юнит-тесты (`cd app && swift test`, 190 тестов) требуют XCTest. Он есть только в полном Xcode, поэтому на каждый push тесты гоняются в GitHub Actions. Релизный архив собирается только после зелёных тестов на том же коммите.
 
 ### Структура
 

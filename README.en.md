@@ -168,7 +168,7 @@ To [check the upper range of a voice](docs/VOICE_RANGE.md), stop live processing
 
 To [check Core Audio stream formats](docs/HAL_MONITOR.md) after building, run `app/.build/release/rvcmac-harness --check-audio-devices` from the repository root. This command does not start the microphone or change device settings.
 
-The unit tests (`cd app && swift test`, 186 tests) need XCTest, which only full Xcode provides, so they run in GitHub Actions on every push. The release archive is built only after the tests pass on the same commit.
+The unit tests (`cd app && swift test`, 190 tests) need XCTest, which only full Xcode provides, so they run in GitHub Actions on every push. The release archive is built only after the tests pass on the same commit.
 
 ### Layout
 

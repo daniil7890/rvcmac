@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 
 import librosa
 import numpy as np
@@ -21,6 +22,7 @@ compare = load('compare_pitch')
 control = load('synth_control')
 MODES = ('fcpe', 'swift', 'low', 'periodic')
 BOUNDARIES = ('swift', 'periodic', 'adjacent', 'interior', 'sustain')
+TRIO = ('fcpe', 'swift', 'sustain')
 HOP = 160
 HALF = 512
 
@@ -36,6 +38,9 @@ def validate(traces, names=MODES):
     base = stock_trace[0]
     if not base.get('commit') or base['commit'] == 'unknown':
         raise ValueError('missing revision')
+    if names == TRIO and (not isinstance(base['commit'], str)
+                          or not re.fullmatch('[a-f0-9]{7,40}', base['commit'])):
+        raise ValueError('a clean revision is required for a listening trio')
     for mode, trace in zip(names, traces):
         threshold = {'fcpe': 0.006, 'low': 0.2}.get(mode, 0.5)
         restricted = mode in ('adjacent', 'interior', 'sustain')
@@ -66,7 +71,14 @@ def validate(traces, names=MODES):
                 stock = np.asarray(original['rawHz'])
                 if np.any((stock > 0) & (stock != raw)):
                     raise ValueError('recovery altered an existing pitch')
-                if restricted:
+                # The listening trio has no intermediate periodic/adjacent traces.
+                # Check the observable recovery constraints on every history cell.
+                if names == TRIO:
+                    scores = np.asarray(block['confidence'], dtype=np.float32)
+                    added = scores[(stock == 0) & (raw > 0)]
+                    if not np.all((added >= np.float32(0.2)) & (added < 0.5)):
+                        raise ValueError('invalid sustain confidence')
+                elif restricted:
                     references = ('periodic',) if mode == 'adjacent' else ('periodic', 'adjacent')
                     for name in references:
                         parent = traces[names.index(name)][0]['blocks'][i]
@@ -107,7 +119,7 @@ def summarize(ref, values, names=MODES):
     shared = active & np.all(np.asarray(values) > 0, axis=0)
     modes = {}
     stock = values[names.index('swift')] > 0
-    masks = boundary_masks(active) if names == BOUNDARIES else {}
+    masks = boundary_masks(active) if names in (BOUNDARIES, TRIO) else {}
     for mode, x in zip(names, values):
         detected = x > 0
         matched = active & detected
@@ -188,17 +200,29 @@ def window_changes(stock, trace):
             for name, mask in masks.items()}
 
 
-def _report(paths, names, lag_ms):
+def _read(paths):
+    return [control.stages.read_trace(Path(p)) for p in paths]
+
+
+def _check_lag(lag_ms):
     if type(lag_ms) is not int or lag_ms < 0 or lag_ms % 10:
         raise ValueError('lag must be a nonnegative multiple of 10 ms')
-    traces = [control.stages.read_trace(Path(p)) for p in paths]
+
+
+def _measure(traces, names, lag_ms):
     validate(traces, names)
-    mic = traces[0][1].ravel().astype(float)
+    stock = traces[names.index('swift')]
+    mic = stock[1].ravel().astype(float)
     report = dict(schema=1, lagMs=lag_ms, tracker=direct(traces, mic, names),
                   output=final_output(traces, mic, lag_ms, names))
-    if names == BOUNDARIES:
-        report['windows'] = {name: window_changes(traces[0], t) for name, t in zip(names, traces)}
+    if names in (BOUNDARIES, TRIO):
+        report['windows'] = {name: window_changes(stock, t) for name, t in zip(names, traces)}
     return report
+
+
+def _report(paths, names, lag_ms):
+    _check_lag(lag_ms)
+    return _measure(_read(paths), names, lag_ms)
 
 
 def evaluate(fcpe, swift, low, periodic, lag_ms=80):
@@ -209,20 +233,39 @@ def boundaries(swift, periodic, adjacent, interior, sustain, lag_ms=80):
     return _report((swift, periodic, adjacent, interior, sustain), BOUNDARIES, lag_ms)
 
 
+def read_trio(fcpe, swift, sustain):
+    """Load a verified listening trio. Synth identity must be ensured by the caller."""
+    traces = _read((fcpe, swift, sustain))
+    validate(traces, TRIO)
+    return traces
+
+
+def trio_report(traces, lag_ms=80):
+    """Measure an in-memory trio on the same input and output grids."""
+    _check_lag(lag_ms)
+    return _measure(traces, TRIO, lag_ms)
+
+
+def trio(fcpe, swift, sustain, lag_ms=80):
+    return _report((fcpe, swift, sustain), TRIO, lag_ms)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('traces', nargs='+', type=Path, metavar='DIR',
                         help='FCPE, SwiftF0 0.50, SwiftF0 0.20, periodic')
-    parser.add_argument('--boundaries', action='store_true',
-                        help='instead use SwiftF0 0.50, periodic, adjacent, interior, sustain')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--boundaries', action='store_const', dest='modes', const=BOUNDARIES,
+                       help='instead use SwiftF0 0.50, periodic, adjacent, interior, sustain')
+    group.add_argument('--trio', action='store_const', dest='modes', const=TRIO,
+                       help='instead use FCPE, SwiftF0 0.50, sustain from a clean revision')
+    parser.set_defaults(modes=MODES)
     parser.add_argument('--lag-ms', type=int, default=80)
     args = parser.parse_args()
-    expected = BOUNDARIES if args.boundaries else MODES
-    if len(args.traces) != len(expected):
-        parser.error('expected trace directories in order: '+', '.join(expected))
+    if len(args.traces) != len(args.modes):
+        parser.error('expected trace directories in order: '+', '.join(args.modes))
     try:
-        operation = boundaries if args.boundaries else evaluate
-        report = operation(*args.traces, lag_ms=args.lag_ms)
+        report = _report(args.traces, args.modes, args.lag_ms)
     except (OSError, KeyError, TypeError, IndexError, ValueError, RuntimeError) as error:
         parser.error('trace comparison failed ('+type(error).__name__+'). Check input and settings.')
     print(json.dumps(report, allow_nan=False, indent=2))

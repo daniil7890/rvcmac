@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>RVCMac · Слепое сравнение</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.45 system-ui,sans-serif;--bg:#f4f6fb;--card:white;--ink:#172240;--muted:#526079;--line:#d5dcea;--blue:#314bc4;--wash:#edf1ff;--green:#066b51;--bad:#ac2430}
+@media(prefers-color-scheme:dark){
+:root{--bg:#101320;--card:#1c2132;--ink:#f2f5ff;--muted:#bdc6dc;--line:#3a435c;--blue:#adbcff;--wash:#283560;--green:#76dfc0;--bad:#ffacb4}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink)}
+main{margin:auto;max-width:48rem;padding:clamp(16px,4vw,36px) 16px}
+header,nav,.track,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-weight:650;font-size:.94rem} header span:first-child{color:var(--blue)}
+progress{width:100%;height:8px;display:block;margin:14px 0 24px;accent-color:var(--blue)}
+h1{font-size:clamp(1.45rem,4vw,2rem);line-height:1.15;letter-spacing:-.03em;margin:0}
+p{margin:10px 0 18px} p,small,footer,summary{color:var(--muted)}
+.track,section#finish{background:var(--card);border-radius:16px;border:1px solid var(--line);padding:8px 14px;margin:8px 0}
+.track strong{display:grid;place-items:center;flex:none;width:2.2rem;height:2.2rem;border-radius:50%;background:var(--wash);color:var(--blue);font-size:1.1rem}
+audio{flex:1;min-width:0;width:100%;height:42px}
+.track span{font-size:.875rem;min-width:6.5rem;text-align:right;color:var(--muted)}
+.track span.done{color:var(--green);font-weight:600}
+fieldset{border:0;padding:0;min-width:0;margin:20px 0 16px}
+legend{font-weight:650;padding:0;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+label,button{display:flex;justify-content:center;align-items:center;gap:8px;font:inherit;font-weight:550;min-height:44px;background:var(--card);border:1px solid var(--line);border-radius:12px;color:inherit;cursor:pointer;padding:9px 14px}
+label{grid-column:span 2;padding:8px 4px}label:nth-last-child(-n+2){grid-column:span 3}
+input{font:inherit;accent-color:var(--blue);max-width:100%;margin:0}
+:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+:is(button,label):hover:not(:disabled),label:has(:checked){background:var(--wash);border-color:var(--blue);color:var(--blue)}
+button.primary:not(:disabled){background:var(--blue);color:var(--bg);border-color:transparent;padding-inline:24px}
+button:disabled,fieldset:disabled label{background:transparent;color:var(--muted);cursor:default}
+footer{font-size:.9rem;border-top:1px solid var(--line);margin:24px 0 10px;padding-top:16px;flex-wrap:wrap}
+summary{cursor:pointer;padding:10px 0}
+section#finish{padding:clamp(16px,4vw,28px)}
+table{font-variant-numeric:tabular-nums;width:100%;border-collapse:collapse;font-size:.94rem}
+th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px 4px}
+th:first-child{text-align:left}
+#result{margin-top:22px;overflow:auto}
+#error{color:var(--bad);font-weight:550}
+[hidden]{display:none}
+@media(max-width:520px){
+.track{display:grid;grid-template-columns:2rem 1fr;gap:4px 10px;padding:8px}
+.track span{grid-row:1;grid-column:2;text-align:left}
+.track strong{grid-row:1/3;align-self:start;width:2rem;height:2rem}
+label{font-size:.92rem;gap:5px}
+}
+</style>
+</head>
+<body>
+<main>
+<header><span>RVCMac · На слух</span><span id="counter" aria-live="polite"></span></header>
+<progress id="progress" value="0" max="__COUNT__" aria-label="Готовые оценки"></progress>
+<section id="trial">
+<h1>Где голос звучит естественнее?</h1>
+<p>Прослушайте все три записи от начала до конца на одной громкости. Обратите внимание на начало фраз, срывы высоты и звук в паузах. В некоторых тройках записи одинаковые.</p>
+<div class="track"><strong>A</strong><audio id="A" controls preload="metadata" aria-label="Вариант A"></audio><span id="stateA"></span></div>
+<div class="track"><strong>B</strong><audio id="B" controls preload="metadata" aria-label="Вариант B"></audio><span id="stateB"></span></div>
+<div class="track"><strong>C</strong><audio id="C" controls preload="metadata" aria-label="Вариант C"></audio><span id="stateC"></span></div>
+<fieldset id="choices" disabled>
+<legend>Выберите лучший вариант или два равноценных</legend>
+<div class="grid">
+<label><input name="vote" type="radio" value="A">A</label>
+<label><input name="vote" type="radio" value="B">B</label>
+<label><input name="vote" type="radio" value="C">C</label>
+<label><input name="vote" type="radio" value="AB">A и B</label>
+<label><input name="vote" type="radio" value="AC">A и C</label>
+<label><input name="vote" type="radio" value="BC">B и C</label>
+<label><input name="vote" type="radio" value="tie">Все равны</label>
+<label><input name="vote" type="radio" value="skip">Не могу оценить</label>
+</div>
+</fieldset>
+<nav><button id="back">Назад</button><button class="primary" id="next" disabled>Далее</button></nav>
+</section>
+<section id="finish" hidden>
+<h1>Все оценки готовы</h1>
+<p>Сохраните ответы. Затем выберите <b>key.json</b> из папки уровнем выше. После раскрытия результатов изменить оценки в этой вкладке нельзя.</p>
+<input type="file" id="unlock" accept=".json" aria-label="Открыть ключ">
+<div id="result" aria-live="polite"></div>
+</section>
+<p id="error" role="alert"></p>
+<footer><button id="save">Сохранить ответы</button>
+<details id="restore"><summary>Загрузить ответы</summary>
+<p>Выберите сохранённый JSON этой сессии. Он заменит ответы в этой вкладке.</p>
+<input type="file" id="resume" accept=".json" aria-label="Загрузить ответы">
+</details></footer>
+<small>Всё работает локально. Перед перерывом или закрытием вкладки сохраните ответы в файл.</small>
+</main>
+<script>
+'use strict';
+const session = '__SESSION__', count = __COUNT__, keyHash = '__KEY_HASH__';
+const choices = ['A','B','C','AB','AC','BC','tie','skip'];
+const modes = ['fcpe','swift','sustain'];
+const labels = ['FCPE','SwiftF0','SwiftF0 sustain'];
+
+function readAnswers(data) {
+  if (data?.session !== session || !Array.isArray(data.votes) || data.votes.length !== count ||
+      data.votes.some(x => x !== null && !choices.includes(x))) throw Error();
+  return data.votes.slice();
+}
+
+async function readKey(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  if (Array.from(digest, x => x.toString(16).padStart(2, '0')).join('') !== keyHash) throw Error();
+  const data = JSON.parse(new TextDecoder().decode(bytes));
+  if (data?.session !== session || !Array.isArray(data.trials) || data.trials.length !== count) throw Error();
+  for (const {item, order} of data.trials) {
+    if (!Number.isSafeInteger(item) || item < 1 || (order !== null && (!Array.isArray(order) ||
+        order.length !== 3 || !modes.every(name => order.includes(name))))) throw Error();
+  }
+  return data.trials;
+}
+
+function score(trials, votes) {
+  const rows = [[0,1],[0,2],[1,2]].map(([a,b]) => ({a,b,left:0,right:0,tied:0,unknown:0}));
+  let controls = 0, same = 0, skipped = 0;
+  trials.forEach(({order}, i) => {
+    const v = votes[i];
+    if (!choices.includes(v)) throw Error();
+    if (order === null) {
+      controls++;
+      if (v === 'tie') same++;
+      return;
+    }
+    if (v === 'skip') skipped++;
+    const best = m => v === 'tie' || v.includes('ABC'[order.indexOf(modes[m])]);
+    for (const row of rows) {
+      const a = best(row.a), b = best(row.b);
+      if (a && b) row.tied++;
+      else if (a) row.left++;
+      else if (b) row.right++;
+      else row.unknown++;
+    }
+  });
+  return {rows,controls,same,skipped};
+}
+
+function complete(audio) {
+  const played = audio.played;
+  let end = 0;
+  for (let i=0; i<played.length; i++) {
+    if (played.start(i) > end + 0.02) return false;
+    end = played.end(i);
+  }
+  return end > 0 && end + 0.02 >= audio.duration;
+}
+
+function mount() {
+  const el = id => document.getElementById(id);
+  const tracks = ['A','B','C'].map(el);
+  let index = 0, busy = false, finished = false;
+  let votes = Array(count).fill(null), heard = votes.map(() => new Set());
+  function update() {
+    el('choices').disabled = busy || heard[index].size !== 3;
+    el('next').disabled = !votes[index] || el('choices').disabled;
+    el('back').disabled = busy || index === 0;
+    el('progress').value = votes.filter(Boolean).length;
+    for (const track of tracks) {
+      const done = heard[index].has(track.id), state = el('state'+track.id);
+      state.textContent = done ? 'Прослушано' : 'До конца';
+      state.className = done ? 'done' : '';
+    }
+  }
+  function show() {
+    el('error').textContent = '';
+    el('counter').textContent = 'Тройка '+(index+1)+' из '+count;
+    el('next').textContent = index === count-1 ? 'Завершить' : 'Далее';
+    for (const track of tracks) {
+      track.pause();
+      track.src = (index+1)+'-'+track.id+'.wav';
+    }
+    for (const input of document.querySelectorAll('input[name=vote]')) input.checked = votes[index] === input.value;
+    update();
+  }
+  for (const track of tracks) {
+    track.onplay = () => tracks.forEach(other => { if (other !== track) other.pause(); });
+    track.onended = () => {
+      if (!track.ended || finished) return;
+      if (complete(track)) {
+        heard[index].add(track.id);
+        el('error').textContent = '';
+        update();
+      } else el('error').textContent = 'Прослушайте '+track.id+' ещё раз без перемотки.';
+    };
+    track.onerror = () => {
+      if (!finished) el('error').textContent = 'Не удалось прочитать WAV. Проверьте, что файлы лежат рядом со страницей.';
+    };
+  }
+  el('choices').onchange = e => {
+    if (el('choices').disabled || finished) return;
+    votes[index] = e.target.value;
+    update();
+  };
+  el('back').onclick = () => { if (index && !busy && !finished) { index--; show(); } };
+  el('next').onclick = () => {
+    if (el('next').disabled || finished) return;
+    const missing = votes.indexOf(null);
+    if (index+1 < count) { index++; show(); }
+    else if (missing !== -1) { index = missing; show(); }
+    else finish();
+  };
+  function finish() {
+    finished = true;
+    tracks.forEach(track => track.pause());
+    el('counter').textContent = 'Готово';
+    el('progress').value = count;
+    el('trial').hidden = el('restore').hidden = true;
+    el('finish').hidden = false;
+    el('error').textContent = '';
+  }
+  el('save').onclick = () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify({session,votes})], {type:'application/json'}));
+    link.download = 'answers-'+session+'.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+  };
+  el('resume').onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file || busy || finished) return;
+    busy = true;
+    update();
+    try {
+      if (file.size > 65536) throw Error();
+      votes = readAnswers(JSON.parse(await file.text()));
+      heard = votes.map(v => new Set(v ? 'ABC' : ''));
+      index = votes.indexOf(null);
+      el('restore').open = false;
+      if (index < 0) finish();
+      else show();
+    } catch {
+      el('error').textContent = 'Выберите файл ответов этой сессии.';
+    } finally {
+      busy = false;
+      if (!finished) update();
+    }
+  };
+  el('unlock').onchange = async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file || busy || !finished || el('unlock').disabled) return;
+    busy = true;
+    try {
+      if (file.size > 65536) throw Error();
+      const result = score(await readKey(await file.arrayBuffer()), votes);
+      const table = document.createElement('table');
+      function row(items, head=false) {
+        const tr = table.insertRow();
+        items.forEach((value,i) => {
+          const cell = document.createElement(head || !i ? 'th' : 'td');
+          if (head || !i) cell.scope = head ? 'col' : 'row';
+          cell.textContent = value;
+          tr.append(cell);
+        });
+      }
+      row(['Пара','За первый','За второй','Равны','Неясно'],true);
+      for (const r of result.rows) row([labels[r.a]+' / '+labels[r.b],r.left,r.right,r.tied,r.unknown]);
+      const info = document.createElement('p');
+      info.textContent = 'Пропущено основных троек — '+result.skipped+
+        '. В графу «Неясно» входят пропуски и случаи, когда выбран только третий вариант.';
+      const checks = document.createElement('strong');
+      checks.textContent = 'Одинаковые записи отмечены как равные в '+result.same+' из '+result.controls+' контрольных троек.';
+      el('result').replaceChildren(table,info,checks);
+      el('error').textContent = '';
+      el('unlock').disabled = true;
+    } catch {
+      el('error').textContent = globalThis.crypto?.subtle ? 'Нужен исходный key.json именно этой сессии.' :
+        'Для проверки ключа откройте страницу в браузере с поддержкой Web Crypto.';
+    } finally { busy = false; }
+  };
+  show();
+}
+mount();
+</script>
+</body>
+</html>

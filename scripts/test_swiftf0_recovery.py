@@ -40,7 +40,8 @@ def fixture(root, names=recovery.MODES):
                                    sineSHA256='b'*64, noiseSHA256='c'*64))
                 np.concatenate([x, np.zeros(16*400+16*480+10*480)]).astype('<f4').tofile(audio)
         manifest = dict(schema=1, tracker='fcpe' if mode == 'fcpe' else 'swiftf0', threshold=threshold,
-                        commit='abcdef1-dirty', compute='cpu', inputRate=48000, outputRate=48000,
+                        commit='abcdef1' if names == recovery.TRIO else 'abcdef1-dirty',
+                        compute='cpu', inputRate=48000, outputRate=48000,
                         modelRate=40000, warmup=10, seed=1, indexRatio=0, protect=0.5, gateDB=-60,
                         gateHysteresisDB=6, gateHoldMs=200, pitch=12, center16=-272, nsfPhase='reset',
                         hop16=160, blockF=10, regionF=16, skip=50, fadeSamples=2400, blocks=blocks)
@@ -75,6 +76,86 @@ class RecoveryTests(unittest.TestCase):
         root = self.paths[0].parent/'boundaries'
         root.mkdir()
         return fixture(root, recovery.BOUNDARIES)
+
+    def trio_paths(self):
+        root = self.paths[0].parent/'trio'
+        root.mkdir()
+        return fixture(root, recovery.TRIO)
+
+    def test_trio_cli_and_in_memory_report_use_swift_baseline(self):
+        paths = self.trio_paths()
+        result = subprocess.run([sys.executable, '-I', '-B', SCRIPT, '--trio', *paths, '--lag-ms', '80'],
+                                capture_output=True, text=True, check=True)
+        self.assertNotIn(str(paths[0].parent), result.stdout)
+        data = json.loads(result.stdout)
+        traces = recovery.read_trio(*paths)
+        with patch.object(recovery.control.stages, 'read_trace', side_effect=AssertionError):
+            self.assertEqual(recovery.trio_report(traces), data)
+        self.assertEqual(recovery.trio(*paths), data)
+        for stage in ('tracker', 'output'):
+            self.assertEqual(list(data[stage]['modes']), ['fcpe', 'swift', 'sustain'])
+            for row in data[stage]['modes'].values():
+                self.assertEqual(row['extraAll'], sum(row[k] for k in (
+                    'extraBefore', 'extraAfter', 'extraBetween', 'extraEdges', 'extraVoiced')))
+        self.assertEqual(data['tracker']['sharedPairs'], 91)
+        self.assertEqual(data['output']['sharedPairs'], 85)
+        self.assertEqual([x['addedCorrect'] for x in data['tracker']['modes'].values()], [1, 0, 1])
+        self.assertEqual([x['central']['blocks'] for x in data['windows'].values()], [1, 0, 1])
+
+    def test_trio_requires_clean_revision_and_matching_stock_settings(self):
+        paths = self.trio_paths()
+        for p in paths:
+            path = p/'manifest.json'
+            path.write_text(path.read_text().replace('abcdef1', 'abcdef1-dirty'))
+        with self.assertRaisesRegex(ValueError, 'clean revision'):
+            recovery.read_trio(*paths)
+        for p in paths:
+            path = p/'manifest.json'
+            path.write_text(path.read_text().replace('abcdef1-dirty', 'abcdef1'))
+        for i, key, value in [(0, 'commit', '1234567'), (0, 'threshold', 0.5), (1, 'threshold', 0.2),
+                              (0, 'seed', 2), (0, 'pitch', 0), (1, 'gated', True), (2, 'gain', 0.8),
+                              (2, 'recoverySupport', 'adjacent'), (2, 'periodicRecovery', False),
+                              (0, 'noiseSHA256', 'e'*64), (2, 'phoneSHA256', 'f'*64),
+                              (2, 'confidence', [0.8]*66), (2, 'rawHz', [221]*66)]:
+            with self.subTest(key=key):
+                path = paths[i]/'manifest.json'
+                original = path.read_text()
+                data = json.loads(original)
+                block = data['blocks'][0]
+                target = block if key in block else data
+                target[key] = value
+                if key == 'rawHz':
+                    block['shiftedHz'] = [442]*66
+                path.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    recovery.read_trio(*paths)
+                path.write_text(original)
+        with self.assertRaises(ValueError):
+            recovery.read_trio(*paths[::-1])
+        with (paths[0]/'audio.f32').open('r+b') as handle:
+            handle.write(np.float32(0.25).tobytes())
+        with self.assertRaisesRegex(ValueError, 'different input'):
+            recovery.read_trio(*paths)
+
+    def test_trio_checks_added_confidence_in_context_and_at_thresholds(self):
+        traces = recovery.read_trio(*self.trio_paths())
+        stock, sustain = [t[0]['blocks'][0] for t in traces[1:]]
+        stock['rawHz'][0] = stock['shiftedHz'][0] = 0
+        stock['confidence'][0] = sustain['confidence'][0] = 0.2
+        recovery.validate(traces, recovery.TRIO)
+        for score in [0.19, 0.5]:
+            stock['confidence'][0] = sustain['confidence'][0] = score
+            with self.assertRaises(ValueError):
+                recovery.trio_report(traces)
+
+    def test_trio_arguments_and_lag(self):
+        paths = self.trio_paths()
+        for args in [('--trio', *paths[:2]), ('--trio', '--boundaries', *paths)]:
+            proc = subprocess.run([sys.executable, '-I', '-B', SCRIPT, *args], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn(str(paths[0].parent), proc.stderr)
+        with self.assertRaisesRegex(ValueError, 'lag'):
+            recovery.trio(*paths, lag_ms=71)
 
     def test_boundary_cli_all_swift_and_added_relative_to_stock(self):
         result = subprocess.run([sys.executable, '-I', '-B', SCRIPT, '--boundaries', *self.boundary_paths(),
